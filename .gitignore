@@ -1,0 +1,43 @@
+# Local credentials. Only the blank root template belongs in Git.
+.env
+.env.*
+!/.env.example
+*.secret
+*.key
+*.pem
+*.pfx
+*.p12
+
+# Interview databases, checkpoints, logs, and exported reports
+.runtime/
+*.sqlite*
+*.db
+*.db-shm
+*.db-wal
+*.log
+*.pid
+interview.json
+interview (*).json
+
+# Local model runs and presentation artifacts (keep the verification script)
+/docs/live-evidence/
+/docs/Agent-Security-汇报方案.md
+/docs/presentation-evidence/*
+!/docs/presentation-evidence/verify_tool_access.py
+
+# Python, frontend dependencies and build artifacts
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.venv/
+venv/
+node_modules/
+dist/
+*.tsbuildinfo
+
+# Machine-specific editor and OS files
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

@@ -1,0 +1,380 @@
+.work,
+.finish {
+  display: grid;
+  gap: 22px;
+  min-width: 0;
+  grid-template-columns: minmax(0, 1fr);
+}
+.workHead,
+.switcher,
+.numbers,
+.taskItem,
+.add,
+.version,
+.work .who,
+.work h3,
+.work .actions small,
+.permissions .capability > div:last-child {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+.workHead,
+.work .who,
+.permissions .capability {
+  justify-content: space-between;
+}
+.switcher {
+  gap: 26px;
+}
+.switcher button {
+  font-weight: 600;
+  color: var(--sub);
+  height: 44px;
+  border-bottom: 3px solid transparent;
+}
+.switcher [data-on="true"] {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+.work .poster {
+  padding: 30px 40px;
+  gap: 14px;
+}
+.work .wave {
+  position: absolute;
+  width: 53%;
+  top: 50%;
+  right: 0;
+  transform: translateY(-50%);
+  margin: 0;
+  opacity: 0.84;
+}
+.work .poster > *:not(svg) {
+  position: relative;
+}
+.work .welcome p {
+  max-width: 54%;
+  margin: 0;
+  color: #c5e7e3;
+}
+.welcome button {
+  align-self: flex-start;
+  border-radius: 9px;
+  padding: 10px 18px;
+  color: #113e3b;
+  background: #bcf4e1;
+  font-weight: 600;
+}
+.numbers {
+  gap: 44px;
+  color: #c0dcd6;
+}
+.numbers > div {
+  display: grid;
+  gap: 2px;
+}
+.numbers strong {
+  font: 600 36px/1.2 "Segoe UI";
+  color: white;
+}
+.work small {
+  font-size: 13px;
+  font-weight: 400;
+  color: var(--sub);
+  display: block;
+  line-height: 1.7;
+}
+.work h2 small {
+  display: inline-block;
+  background: #eff5f3;
+  border-radius: 8px;
+  padding: 0 9px;
+  vertical-align: 3px;
+}
+.empty,
+.finish {
+  justify-items: center;
+  align-content: center;
+  text-align: center;
+  padding: 45px 8px 26px;
+  color: var(--sub);
+  display: grid;
+}
+.empty h3,
+.finish h2 {
+  color: #233e3f;
+  margin: 12px 0 0;
+}
+.empty p,
+.finish p {
+  margin: 6px 0 20px;
+}
+.finish {
+  gap: 4px;
+  padding: 64px 20px;
+}
+.finish > svg,
+.empty > svg {
+  color: #219487;
+}
+.listPanel .sectiontitle {
+  margin-bottom: 14px;
+}
+.listPanel .sectiontitle button {
+  color: var(--sub);
+}
+.taskActions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 6px;
+}
+.taskItem {
+  padding: 20px 0;
+  gap: 20px;
+  border-top: 1px solid #e9f0ef;
+}
+.taskItem:last-child {
+  padding-bottom: 0;
+}
+.taskName {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.taskName strong {
+  font-size: 16px;
+  display: block;
+  margin-bottom: 5px;
+}
+.initial {
+  display: grid;
+  place-items: center;
+  background: #e8f5f1;
+  color: #09685f;
+  border-radius: 50%;
+  width: 44px;
+  height: 44px;
+  font-size: 17px;
+}
+.badge {
+  background: #f0f4f3;
+  color: #54716e;
+  padding: 4px 10px;
+  font-size: 13px;
+  border-radius: 8px;
+}
+.badge.published {
+  background: #fff4de;
+  color: #946121;
+}
+.badge.active,
+.notice,
+.work .who[data-on="true"] {
+  background: #dff5ee;
+  color: #06675b;
+}
+.notice {
+  padding: 14px 20px;
+  border-radius: 12px;
+  overflow-wrap: anywhere;
+}
+.work .alert {
+  margin: 0;
+}
+.archive,
+.fields {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 18px;
+}
+.archive {
+  grid-template-columns: minmax(240px, 32%) minmax(0, 1fr);
+  align-items: start;
+}
+.work .side {
+  padding: 30px 24px;
+}
+.add {
+  margin: 18px 0;
+}
+.add .primary {
+  padding: 0 14px;
+}
+.work .who {
+  width: 100%;
+  padding: 12px;
+  border-radius: 10px;
+  overflow-wrap: anywhere;
+}
+.work .who small {
+  flex-shrink: 0;
+}
+.work fieldset {
+  margin: 0;
+  min-inline-size: 0;
+}
+.work label {
+  margin: 0;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.work input:not([type="file"], [type="checkbox"]),
+.work select,
+.work textarea {
+  background: white;
+  width: 100%;
+  min-width: 0;
+  height: 44px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  display: block;
+  padding: 9px 12px;
+  font-weight: 400;
+  color: #314c4d;
+}
+.work label :is(select, textarea, input) {
+  margin-top: 7px;
+}
+.work :is(input, select, textarea):focus {
+  outline: 2px solid #31ae946e;
+  outline-offset: 1px;
+}
+.work .resume,
+.work .create {
+  display: grid;
+  gap: 20px;
+  grid-template-columns: minmax(0, 1fr);
+}
+.work .resume textarea {
+  height: 210px;
+}
+.work .actions {
+  margin-top: 0;
+  flex-wrap: wrap;
+}
+.version {
+  align-items: flex-end;
+}
+.version label {
+  flex: 1;
+}
+.upload {
+  display: grid;
+  justify-items: center;
+  gap: 5px;
+  padding: 24px 10px;
+  border: 1px dashed #6cb7ac;
+  border-radius: 12px;
+  background: #f5fbf9;
+  color: #067568;
+  position: relative;
+  text-align: center;
+}
+.upload:focus-within {
+  outline: 2px solid var(--accent);
+}
+.upload input {
+  cursor: pointer;
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  opacity: 0;
+  margin: 0 !important;
+}
+.work .create h3 {
+  padding-top: 18px;
+  border-top: 1px solid var(--border);
+  color: var(--accent);
+}
+.four {
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  align-items: center;
+}
+.work .create .ghost {
+  justify-self: start;
+}
+.work .actions small {
+  gap: 4px;
+}
+.locked p {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  text-align: left;
+}
+.detailBox {
+  width: min(670px, 95vw);
+  max-height: 85vh;
+  overflow: auto;
+}
+.detailBox details {
+  border: 0;
+  padding-top: 0;
+}
+.permissions .capability {
+  padding: 15px 0;
+  border-top: 1px solid var(--border);
+  flex-wrap: wrap;
+}
+.permissions .capability > div:last-child {
+  flex-wrap: wrap;
+}
+.permissions label {
+  cursor: pointer;
+  font-weight: 400;
+}
+.permissions input {
+  accent-color: var(--accent);
+  margin-right: 7px;
+}
+@media (max-width: 760px) {
+  .work .panel,
+  .work .poster {
+    padding: 22px;
+  }
+  .archive,
+  .fields {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .four {
+    grid-template-columns: 1fr 1fr;
+  }
+  .workHead,
+  .taskItem,
+  .sectiontitle {
+    flex-wrap: wrap;
+  }
+  .workHead,
+  .taskItem,
+  .switcher {
+    gap: 12px;
+  }
+  .taskName {
+    flex-basis: 75%;
+  }
+  .taskItem .initial {
+    display: none;
+  }
+  .work .taskItem button {
+    margin-left: auto;
+  }
+  .work .wave {
+    opacity: 0.28;
+    width: 70%;
+  }
+  .work .welcome p {
+    max-width: 95%;
+  }
+  .work .primary,
+  .work .ghost {
+    padding: 0 12px;
+  }
+  .numbers {
+    gap: 26px;
+  }
+  .work .actions {
+    gap: 16px;
+  }
+}

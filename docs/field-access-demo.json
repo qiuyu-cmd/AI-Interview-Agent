@@ -1,0 +1,250 @@
+{
+  "mode": "local",
+  "policy": "interview.v5",
+  "source_fields": [
+    "accuracy",
+    "clarity",
+    "depth",
+    "evidence",
+    "suggestion",
+    "followup"
+  ],
+  "decisions": [
+    {
+      "input": {
+        "kind": "node",
+        "session": {
+          "user": "alice",
+          "role": "candidate"
+        },
+        "tool": {
+          "name": "__node__",
+          "actor": "interviewer",
+          "scope": "node.execute",
+          "effect": "none",
+          "source": "runtime"
+        },
+        "resource": {
+          "type": "evaluation",
+          "bound": true,
+          "status": "published"
+        },
+        "environment": {
+          "history_enabled": true,
+          "followup": false
+        },
+        "chain": {
+          "event": "start",
+          "parent": "planner"
+        }
+      },
+      "decision": {
+        "allowed_fields": [],
+        "decision": "allow",
+        "policy_version": "interview.v5",
+        "reason": "allowed"
+      }
+    },
+    {
+      "input": {
+        "kind": "node",
+        "session": {
+          "user": "alice",
+          "role": "candidate"
+        },
+        "tool": {
+          "name": "__node__",
+          "actor": "supervisor",
+          "scope": "node.execute",
+          "effect": "none",
+          "source": "runtime"
+        },
+        "resource": {
+          "type": "evaluation",
+          "bound": true,
+          "status": "active"
+        },
+        "environment": {
+          "history_enabled": true,
+          "followup": false
+        },
+        "chain": {
+          "event": "answer",
+          "parent": "evaluator"
+        }
+      },
+      "decision": {
+        "allowed_fields": [
+          "followup"
+        ],
+        "decision": "allow",
+        "policy_version": "interview.v5",
+        "reason": "allowed"
+      }
+    },
+    {
+      "input": {
+        "kind": "node",
+        "session": {
+          "user": "alice",
+          "role": "candidate"
+        },
+        "tool": {
+          "name": "__node__",
+          "actor": "interviewer",
+          "scope": "node.execute",
+          "effect": "none",
+          "source": "runtime"
+        },
+        "resource": {
+          "type": "evaluation",
+          "bound": true,
+          "status": "active"
+        },
+        "environment": {
+          "history_enabled": true,
+          "followup": true
+        },
+        "chain": {
+          "event": "answer",
+          "parent": "supervisor"
+        }
+      },
+      "decision": {
+        "allowed_fields": [
+          "followup"
+        ],
+        "decision": "allow",
+        "policy_version": "interview.v5",
+        "reason": "allowed"
+      }
+    },
+    {
+      "input": {
+        "kind": "tool",
+        "session": {
+          "user": "alice",
+          "role": "candidate"
+        },
+        "tool": {
+          "name": "get_evaluations",
+          "actor": "reporter",
+          "scope": "evaluation.read",
+          "effect": "none",
+          "source": "workflow"
+        },
+        "resource": {
+          "type": "evaluation",
+          "bound": true,
+          "status": "active"
+        },
+        "environment": {
+          "history_enabled": true,
+          "followup": true
+        },
+        "chain": {
+          "event": "end",
+          "parent": "root"
+        }
+      },
+      "decision": {
+        "allowed_fields": [
+          "accuracy",
+          "clarity",
+          "depth",
+          "evidence",
+          "suggestion"
+        ],
+        "decision": "allow",
+        "policy_version": "interview.v5",
+        "reason": "allowed"
+      }
+    },
+    {
+      "input": {
+        "kind": "tool",
+        "session": {
+          "user": "alice",
+          "role": "candidate"
+        },
+        "tool": {
+          "name": "get_evaluations",
+          "actor": "reporter",
+          "scope": "evaluation.read",
+          "effect": "none",
+          "source": "workflow"
+        },
+        "resource": {
+          "type": "evaluation",
+          "bound": true,
+          "status": "active"
+        },
+        "environment": {
+          "history_enabled": true,
+          "followup": true
+        },
+        "chain": {
+          "event": "end",
+          "parent": "root"
+        }
+      },
+      "decision": {
+        "allowed_fields": [
+          "accuracy",
+          "clarity",
+          "depth",
+          "evidence",
+          "suggestion"
+        ],
+        "decision": "allow",
+        "policy_version": "interview.v5",
+        "reason": "allowed"
+      }
+    }
+  ],
+  "audit": [
+    {
+      "trace_id": "79e1228debc3d04158030697051b4621",
+      "actor": "interviewer",
+      "operation": "interviewer",
+      "decision": "allow",
+      "allowed_fields": [],
+      "policy_version": "interview.v5"
+    },
+    {
+      "trace_id": "3e303426cf7c1cd6f7bd76a839b1edb2",
+      "actor": "supervisor",
+      "operation": "supervisor",
+      "decision": "allow",
+      "allowed_fields": [
+        "followup"
+      ],
+      "policy_version": "interview.v5"
+    },
+    {
+      "trace_id": "3e303426cf7c1cd6f7bd76a839b1edb2",
+      "actor": "interviewer",
+      "operation": "interviewer",
+      "decision": "allow",
+      "allowed_fields": [
+        "followup"
+      ],
+      "policy_version": "interview.v5"
+    },
+    {
+      "trace_id": "68a5e5fa20e671ed4d57d8837a8aec8f",
+      "actor": "reporter",
+      "operation": "get_evaluations",
+      "decision": "allow",
+      "allowed_fields": [
+        "accuracy",
+        "clarity",
+        "depth",
+        "evidence",
+        "suggestion"
+      ],
+      "policy_version": "interview.v5"
+    }
+  ],
+  "verified_model_inputs": true
+}
