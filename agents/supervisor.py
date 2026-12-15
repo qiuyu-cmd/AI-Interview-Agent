@@ -1,29 +1,35 @@
-from tools.executor import invoke
+"""主控代理：决定追问（回面试官）还是进入下一考点/结束（进报告员）。"""
+
 from backend.model import generate
 from backend.schemas import Route
+from tools.executor import invoke
+
+SKIPPED_ANSWER = "（跳过）"  # 跳过作答的占位文本，不据此追问
 
 
-async def supervisor(s):
-    topics = await invoke(s, "supervisor", "get_interview_plan")
-    if "get_interview_history" in s["reads"] and s["hint"]:
-        history = await invoke(s, "supervisor", "get_interview_history")
-        last = history[-1] | {"followup": s["hint"]}
+async def supervisor(state):
+    topics = await invoke(state, "supervisor", "get_interview_plan")
+    if "get_interview_history" in state["reads"] and state["hint"]:
+        history = await invoke(state, "supervisor", "get_interview_history")
+        last = history[-1] | {"followup": state["hint"]}
     else:
         last = {}
-    if not s["followup"] and last.get("followup") and last["answer"] != "（跳过）":
+    has_hint = bool(last.get("followup"))
+    is_skipped = last.get("answer") == SKIPPED_ANSWER
+    if not state["followup"] and has_hint and not is_skipped:
         result = await generate(
             "面试主控官",
             "根据主题、回答和追问建议，决定是否值得追问。回答明显过短、偏题或已经充分则next，存在可深入的具体技术细节才followup。",
-            dict(topic=topics[s["index"]], last=last),
+            dict(topic=topics[state["index"]], last=last),
             Route,
             actor="supervisor",
-            state=s,
+            state=state,
         )
         if result["decision"] == "followup":
-            s["followup"] = True
+            state["followup"] = True
             return "interviewer"
-    if s["index"] + 1 >= len(topics):
+    if state["index"] + 1 >= len(topics):
         return "reporter"
-    s["index"] += 1
-    s["followup"] = False
+    state["index"] += 1
+    state["followup"] = False
     return "interviewer"

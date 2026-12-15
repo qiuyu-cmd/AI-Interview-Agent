@@ -1,16 +1,20 @@
-"""Synthesize 16 kHz mono PCM, without taking instructions from the browser."""
+"""合成 16 kHz 单声道 PCM。文本只来自服务端，浏览器无法注入指令。"""
 
 import asyncio
+import subprocess
 from pathlib import Path
+
 from livekit import rtc
 
 HERE = Path(__file__).resolve().parent
 
+SPEAK_TIMEOUT_SECONDS = 15  # 单次合成超时
+MIN_PCM_BYTES = 640  # 少于一个音频帧视为合成失败
+FRAME_BYTES = 640  # 每帧 20ms @16kHz 16bit mono
+
 
 async def synthesize(text):
-    # Close the pipes in the worker thread even if playback is interrupted.
-    import subprocess
-
+    """调用本地 PowerShell TTS 脚本，返回 PCM 字节。"""
     proc = await asyncio.to_thread(
         subprocess.run,
         [
@@ -24,16 +28,17 @@ async def synthesize(text):
         ],
         input=text.encode("utf-8"),
         capture_output=True,
-        timeout=15,
+        timeout=SPEAK_TIMEOUT_SECONDS,
         creationflags=subprocess.CREATE_NO_WINDOW,
     )
     pcm = proc.stdout
-    if proc.returncode or len(pcm) < 640:
+    if proc.returncode or len(pcm) < MIN_PCM_BYTES:
         raise RuntimeError("speech_failed")
     return pcm
 
 
 async def frames(pcm):
-    for idx in range(0, len(pcm), 640):
-        data = pcm[idx : idx + 640]
-        yield rtc.AudioFrame(data, 16000, 1, len(data) // 2)
+    """把 PCM 字节流按帧产出为 AudioFrame 生成器。"""
+    for idx in range(0, len(pcm), FRAME_BYTES):
+        data = pcm[idx : idx + FRAME_BYTES]
+        yield rtc.AudioFrame(data, 16_000, 1, len(data) // 2)

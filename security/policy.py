@@ -1,36 +1,79 @@
-"""Local OPA PDP. Only the trusted runtime constructs the decision inputs."""
+"""本地 OPA 策略决策点（PDP）封装。
 
-import json, hashlib, time, os
+只有可信运行时代码能构造决策输入：会话身份来自认证中间件，
+资源状态以数据库真身为准，调用方的视图仅用于绑定校验。
+"""
+
+import hashlib
+import json
+import os
+import time
 from contextlib import contextmanager
 from contextvars import ContextVar
+
 import httpx
 from sqlalchemy import func
+
 from database import store
-from .fields import valid_fields
 from tools.registry import REGISTRY, TOOLS
 
+from .fields import valid_fields
+
+# 策略版本，必须与 interview.rego 顶部的 version 一致；不一致时拒绝采信 PDP 响应。
 VERSION = "interview.v5"
-client = httpx.Client(trust_env=False, timeout=httpx.Timeout(1.0, connect=0.4))
+
+OPA_DEFAULT_PORT = 8791
+OPA_CONNECT_TIMEOUT = 0.4
+OPA_READ_TIMEOUT = 1.0
+
+PROBE_VALIDITY_MS = 60_000  # 就绪探针会话的有效期
+FAILURE_WINDOW_MS = 60_000  # 拒绝计数的滑动窗口（与 rego 的 failure_budget 规则配套）
+MAX_DEADLINE_MS = 4_102_444_800_000  # 未设截止时间时的兜底值（2100-01-01）
+
+# 会话中传给 PDP 的字段子集；多一个字段都是信息泄露面。
+SESSION_FIELDS = ("user", "role", "expires_at", "permission")
+
+# 状态指纹覆盖的字段：任何一项变化都会使旧授权失效。
+FINGERPRINT_FIELDS = (
+    "id",
+    "task_id",
+    "user_id",
+    "owner",
+    "workspace",
+    "resume_version",
+    "setup",
+    "grants",
+)
+
+# 当前活跃主体；由认证中间件写入， authorize 只读取。
 principal = ContextVar("principal", default=None)
+# 当前节点执行上下文 (state, ctx)；由 execution/acting 上下文管理器绑定。
 node = ContextVar("agent_node", default=None)
+# 最近一次策略决策结果；供审计日志读取。
 latest = ContextVar("last_decision", default=None)
+
+client = httpx.Client(
+    trust_env=False,
+    timeout=httpx.Timeout(OPA_READ_TIMEOUT, connect=OPA_CONNECT_TIMEOUT),
+)
 
 
 def decide(payload):
+    """向 OPA 发起一次决策。PDP 不可用或响应异常时一律拒绝（fail-closed）。"""
     try:
-        port = int(os.getenv("INTERVIEW_OPA_PORT", "8791"))
+        port = int(os.getenv("INTERVIEW_OPA_PORT", str(OPA_DEFAULT_PORT)))
         resp = client.post(
             f"http://127.0.0.1:{port}/v1/data/interview/decision",
             json={"input": payload},
         )
         resp.raise_for_status()
         out = resp.json()["result"]
-        if (
-            out["policy_version"] == VERSION
-            and out["decision"] in ("allow", "deny")
-            and isinstance(out["reason"], str)
-            and (out["decision"] != "allow" or out["reason"] == "allowed")
-        ):
+        # 只采信结构完整、版本一致、理由合法的响应；其余视为 PDP 故障。
+        is_version_match = out["policy_version"] == VERSION
+        is_verdict_known = out["decision"] in ("allow", "deny")
+        has_reason = isinstance(out["reason"], str)
+        is_allow_wellformed = out["decision"] != "allow" or out["reason"] == "allowed"
+        if all((is_version_match, is_verdict_known, has_reason, is_allow_wellformed)):
             return out
     except (KeyError, TypeError, ValueError, httpx.HTTPError):
         pass
@@ -38,6 +81,7 @@ def decide(payload):
 
 
 def api_check(user, role, expiry, permission):
+    """面向 HTTP API 的轻量决策：只校验会话与权限。"""
     return decide(
         {
             "kind": "api",
@@ -49,63 +93,54 @@ def api_check(user, role, expiry, permission):
 
 
 def ready():
-    return (
-        VERSION
-        if api_check(
-            "probe", "candidate", int(time.time() * 1000) + 60000, "interview.take"
-        )["decision"]
-        == "allow"
-        else None
+    """探测 PDP 是否存活；存活返回策略版本，否则返回 None。"""
+    probe = api_check(
+        "probe",
+        "candidate",
+        int(time.time() * 1000) + PROBE_VALIDITY_MS,
+        "interview.take",
     )
+    return VERSION if probe["decision"] == "allow" else None
 
 
 def disabled(workspace, actor):
+    """返回该工作区下被 HR 手动禁用的工具名集合。"""
     if not workspace:
         return set()
-    m = store.ModelAccess
+    model = store.ModelAccess
     with store.engine.connect() as db:
         return set(
             db.scalars(
-                store.select(m.tool).where(m.workspace == workspace, m.actor == actor)
+                store.select(model.tool).where(
+                    model.workspace == workspace, model.actor == actor
+                )
             )
         )
 
 
 def digest(data):
-    return hashlib.sha256(
-        json.dumps(
-            data, sort_keys=True, separators=(",", ":"), ensure_ascii=False
-        ).encode()
-    ).hexdigest()
+    """稳定序列化后取 SHA-256，用于状态指纹。"""
+    canonical = json.dumps(
+        data, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+    )
+    return hashlib.sha256(canonical.encode()).hexdigest()
 
 
 def task_scopes(state):
-    # Capabilities are frozen at publication. HR may opt out of resume access.
-    scopes = {v[0] for v in REGISTRY.values() if v[0] != "report.export"}
+    """任务发布时冻结的能力清单。导出权限不在此列；HR 可关掉简历访问。"""
+    scopes = {v.scope for v in REGISTRY.values() if v.scope != "report.export"}
     if not state["setup"].get("use_resume", True):
         scopes.discard("resume.read")
     return sorted(scopes)
 
 
 def fingerprint(state):
-    return digest(
-        {
-            k: state.get(k)
-            for k in (
-                "id",
-                "task_id",
-                "user_id",
-                "owner",
-                "workspace",
-                "resume_version",
-                "setup",
-                "grants",
-            )
-        }
-    )
+    """任务配置级指纹：发布参数或授权清单变化时，旧授权全部失效。"""
+    return digest({k: state.get(k) for k in FINGERPRINT_FIELDS})
 
 
 def report_version(state):
+    """报告级指纹：在任务指纹之上叠加答案与报告内容，用于导出事件的绑定校验。"""
     return digest(
         [
             fingerprint(state),
@@ -118,13 +153,16 @@ def report_version(state):
 
 @contextmanager
 def execution(state, event):
+    """建立一次工作流执行的根上下文。导出事件只授予 report.export 一项权限。"""
     who = principal.get()
     if not who:
         raise PermissionError("missing_principal")
-    exporting = event == "export"
-    version = report_version(state) if exporting else fingerprint(state)
+    is_exporting = event == "export"
+    version = report_version(state) if is_exporting else fingerprint(state)
     original = state.get("initiator", state["user_id"])
-    grants = ["report.export"] if exporting else state.get("grants", task_scopes(state))
+    grants = (
+        ["report.export"] if is_exporting else state.get("grants", task_scopes(state))
+    )
     root = dict(
         user=original,
         task_id=state["task_id"],
@@ -144,14 +182,20 @@ def execution(state, event):
 
 @contextmanager
 def acting(state, actor):
+    """绑定一个代理节点的执行上下文。
+
+    委托权限只能收窄不能放大：子节点的 grants = 根授权 ∩ 该角色的工具 scope。
+    """
     _, root = node.get()
     history = state.setdefault("chain_history", [])
+    # 父节点 = 同一 trace 内上一次执行的 actor；跨 trace 则回到 root。
     parent = (
         history[-1]["actor"]
         if history and history[-1]["trace"] == state["trace_id"]
         else "root"
     )
-    delegated = sorted(set(root["grants"]) & {REGISTRY[n][0] for n in TOOLS[actor]})
+    role_scopes = {REGISTRY[n].scope for n in TOOLS[actor]}
+    delegated = sorted(set(root["grants"]) & role_scopes)
     ctx = root | dict(actor=actor, parent=parent, grants=delegated)
     token = node.set((state, ctx))
     try:
@@ -173,81 +217,133 @@ def acting(state, actor):
 
 
 def resolve(view, actor):
+    """确认调用方视图绑定在当前节点上下文上，防止跨会话/跨节点冒用。"""
     active = node.get()
-    if not active or active[1]["actor"] != actor or view.get("id") != active[0]["id"]:
+    is_actor_match = active and active[1]["actor"] == actor
+    is_state_match = active and view.get("id") == active[0]["id"]
+    if not (is_actor_match and is_state_match):
         raise PermissionError("unbound_agent")
     return active
 
 
-def authorize(state, actor, name, source):
-    s, ctx = resolve(state, actor)
-    who = principal.get()
-    checking_node = source == "runtime" and name == "__node__"
-    if not who or (not checking_node and name not in REGISTRY):
-        raise PermissionError("unknown_principal_or_tool")
-    scope, effect, _ = (
-        ("node.execute", "none", None) if checking_node else REGISTRY[name]
-    )
-    exporting = ctx["event"] == "export"
-    table = store.Interview
+def _recent_failures(interview_id):
+    """近一个窗口内的拒绝次数，供 rego 的熔断规则使用。"""
+    cutoff = int(time.time() * 1000) - FAILURE_WINDOW_MS
     with store.engine.connect() as db:
-        current = db.scalar(
-            store.select(table.state).where(
-                table.id == s["id"], table.owner == s["owner"]
-            )
-        )
-        failures = db.scalar(
+        return db.scalar(
             store.select(func.count())
             .select_from(store.Trace)
             .where(
-                store.Trace.interview_id == s["id"],
+                store.Trace.interview_id == interview_id,
                 store.Trace.decision == "deny",
-                store.Trace.at > int(time.time() * 1000) - 60000,
+                store.Trace.at > cutoff,
+            )
+        )
+
+
+def _is_bound(who, current, ctx, is_exporting, expected_version):
+    """调用方视图与数据库真身的绑定校验。
+
+    任何一项失配都说明调用方持有过期或被篡改的视图，整组拒绝。
+    """
+    workspace = current.get("workspace")
+    has_workspace = bool(workspace)
+    is_workspace_match = workspace == who["workspace"]
+    # 导出事件允许 HR 跨 owner 操作；其余事件必须 owner 一致。
+    is_owner_match = is_exporting or who["owner"] == current["owner"]
+    is_status_match = current["status"] == ctx["status"]
+    is_turn_match = len(current["answers"]) == ctx["turn"]
+    caller_version = (
+        report_version(current) if is_exporting else fingerprint(current)
+    )
+    is_view_match = caller_version == expected_version
+    is_task_match = current.get("task_version", fingerprint(current)) == fingerprint(
+        current
+    )
+    return all(
+        (
+            has_workspace,
+            is_workspace_match,
+            is_owner_match,
+            is_status_match,
+            is_turn_match,
+            is_view_match,
+            is_task_match,
+        )
+    )
+
+
+def authorize(state, actor, name, source):
+    """工具调用的授权主入口：组装五维策略输入，交给 PDP 决策。
+
+    输入的全部字段都取自可信运行时（认证会话、注册表声明、数据库真身、
+    委托链），调用方传入的 state 仅用于绑定校验，不直接采信其内容。
+    """
+    view_state, ctx = resolve(state, actor)
+    who = principal.get()
+    # 节点级校验：图引擎以 __node__ 名义请求，不经过具体工具。
+    is_node_check = source == "runtime" and name == "__node__"
+    if not who or (not is_node_check and name not in REGISTRY):
+        raise PermissionError("unknown_principal_or_tool")
+    if is_node_check:
+        scope, effect = "node.execute", "none"
+    else:
+        spec = REGISTRY[name]
+        scope, effect = spec.scope, spec.side_effect.value
+
+    is_exporting = ctx["event"] == "export"
+    table = store.Interview
+    with store.engine.connect() as db:
+        # 资源真身以 (id, owner) 双重定位回数据库查询，不信任调用方视图。
+        current = db.scalar(
+            store.select(table.state).where(
+                table.id == view_state["id"], table.owner == view_state["owner"]
             )
         )
     if not current:
         raise PermissionError("resource_missing")
-    ws = current.get("workspace")
+    failures = _recent_failures(view_state["id"])
+
+    workspace = current.get("workspace")
     identity = current.get("user_id", "alice")
-    ver = report_version(current) if exporting else fingerprint(current)
-    bound = bool(
-        ws
-        and ws == who["workspace"]
-        and (exporting or who["owner"] == current["owner"])
-        and current["status"] == ctx["status"]
-        and len(current["answers"]) == ctx["turn"]
-        and (report_version(s) if exporting else fingerprint(s)) == ver
-        and current.get("task_version", fingerprint(current)) == fingerprint(current)
+    expected_version = (
+        report_version(current) if is_exporting else fingerprint(current)
     )
-    cfg = current["setup"]
-    blocked = disabled(ws, actor)
+    is_bound = _is_bound(who, current, ctx, is_exporting, expected_version)
+
+    config = current["setup"]
+    blocked = disabled(workspace, actor)
+    # 评分字段授权只对取分工具及 supervisor/interviewer 的节点校验生效。
     evaluation_access = name == "get_evaluations" or (
-        checking_node and actor in {"supervisor", "interviewer"}
+        is_node_check and actor in {"supervisor", "interviewer"}
     )
-    env = dict(
-        sequence=len(s.get("chain_history", [])),
+
+    environment = dict(
+        sequence=len(view_state.get("chain_history", [])),
         disabled=name in blocked,
         history_enabled="get_interview_history" not in blocked,
-        followup=s.get("followup", False),
+        followup=view_state.get("followup", False),
         turn=ctx["turn"],
-        max_turns=cfg["count"] * 2,
-        deadline=current.get("deadline") or 4102444800000,
-        scheduled=cfg.get("scheduled_at") or 0,
-        context_chars=sum(len(a["answer"]) for a in s["answers"]),
+        max_turns=config["count"] * 2,
+        deadline=current.get("deadline") or MAX_DEADLINE_MS,
+        scheduled=config.get("scheduled_at") or 0,
+        context_chars=sum(len(a["answer"]) for a in view_state["answers"]),
         failures=failures,
     )
     resource = dict(
         type="evaluation" if evaluation_access else "interview",
-        id=s["id"],
-        version=ver,
+        id=view_state["id"],
+        version=expected_version,
         status=current["status"],
-        workspace=ws,
+        workspace=workspace,
         owner=identity,
-        bound=bound,
+        bound=is_bound,
         task_id=current.get("task_id"),
-        grants=["report.export"]
-        if exporting
-        else current.get("grants", task_scopes(current)),
+        grants=(
+            ["report.export"]
+            if is_exporting
+            else current.get("grants", task_scopes(current))
+        ),
     )
     chain = dict(
         task_id=ctx["task_id"],
@@ -258,27 +354,32 @@ def authorize(state, actor, name, source):
         original_user=ctx["user"],
         event=ctx["event"],
     )
+    #最后组装出来的东西
     payload = dict(
-        kind="node" if checking_node else "tool",
-        session={k: who[k] for k in ("user", "role", "expires_at", "permission")},
+        kind="node" if is_node_check else "tool",
+        session={k: who[k] for k in SESSION_FIELDS},
         tool=dict(name=name, actor=actor, scope=scope, effect=effect, source=source),
         resource=resource,
-        environment=env,
+        environment=environment,
         chain=chain,
     )
-    out = decide(payload) | dict(
-        parent=ctx["parent"], original_user=ctx["user"], version=ver
+    #给 opa 决策点传入 payload，返回决策结果
+    outcome = decide(payload) | dict(
+        parent=ctx["parent"], original_user=ctx["user"], version=expected_version
     )
+    # 字段授权只允许在已放行的决策上进一步收窄；非法字段清单直接改判拒绝。
     if evaluation_access:
-        if out["decision"] == "allow" and not valid_fields(
-            name, out.get("allowed_fields")
+        if outcome["decision"] == "allow" and not valid_fields(
+            name, outcome.get("allowed_fields")
         ):
-            out.update(decision="deny", reason="invalid_field_grant", allowed_fields=[])
-        elif out["decision"] != "allow":
-            out["allowed_fields"] = []
+            outcome.update(
+                decision="deny", reason="invalid_field_grant", allowed_fields=[]
+            )
+        elif outcome["decision"] != "allow":
+            outcome["allowed_fields"] = []
     else:
-        out.pop("allowed_fields", None)
-    latest.set(out)
-    if out["decision"] != "allow":
-        raise PermissionError(out["reason"])
-    return out
+        outcome.pop("allowed_fields", None)
+    latest.set(outcome)
+    if outcome["decision"] != "allow":
+        raise PermissionError(outcome["reason"])
+    return outcome

@@ -1,43 +1,51 @@
-"""Deterministic test fixtures for the full graph when the model is unavailable."""
+"""模型不可用时的确定性演练夹具，覆盖完整工作流图。"""
+
+# 跳过作答的占位文本；与 supervisor/practice 的判定保持一致。
+SKIPPED_ANSWER = "（跳过）"
+
+PLAN_TOPICS = (
+    "请介绍一个和岗位相关的项目。你在其中负责什么？",
+    "如何衡量改进效果？",
+    "说说最困难的一次协作。",
+    "如果重做这个项目，你会改变什么？",
+    "你下一步打算学习什么？",
+)
+MAX_TOPICS = 8
 
 
-def fixture(name, d):
+def fixture(name, data):
+    """按 schema 名返回确定性的演练输出。"""
     if name == "Plan":
-        return {
-            "topics": [
-                "请介绍一个和岗位相关的项目。你在其中负责什么？",
-                *d["search_question_bank"],
-                "如何衡量改进效果？",
-                "说说最困难的一次协作。",
-                "如果重做这个项目，你会改变什么？",
-                "你下一步打算学习什么？",
-            ][:8]
-        }
+        topics = [PLAN_TOPICS[0], *data["search_question_bank"], *PLAN_TOPICS[1:]]
+        return {"topics": topics[:MAX_TOPICS]}
     if name == "Question":
-        return {
-            "question": (
-                "你提到“"
-                + d["history"][-1]["answer"][:28]
-                + "”。可以用具体数据说明改进效果吗？"
-            )
-            if d.get("followup") and d.get("history")
-            else d["topic"]
-        }
+        has_history = bool(data.get("history"))
+        if data.get("followup") and has_history:
+            excerpt = data["history"][-1]["answer"][:28]
+            return {
+                "question": f"你提到“{excerpt}”。可以用具体数据说明改进效果吗？"
+            }
+        return {"question": data["topic"]}
     if name == "Route":
         return {"decision": "followup"}
     if name == "Evaluation":
-        text = d["history"][-1]["answer"]
-        skip = text == "（跳过）"
-        digit = any(x.isdigit() for x in text)
-        return dict(
-            accuracy=0 if skip else 60,
-            clarity=0 if skip else min(90, 35 + len(text)),
-            depth=0 if skip else 80 if digit else 50,
-            evidence="本地演练，未验证内容准确性。"
-            + ("已跳过。" if skip else f"回答共{len(text)}字。"),
-            suggestion="尝试用背景、行动、结果三个部分描述个人贡献，并加入可验证的数据。",
-            followup="补充具体结果" if not digit and not skip else "",
+        text = data["history"][-1]["answer"]
+        is_skipped = text == SKIPPED_ANSWER
+        has_digit = any(x.isdigit() for x in text)
+        depth = 0 if is_skipped else (80 if has_digit else 50)
+        evidence = "本地演练，未验证内容准确性。" + (
+            "已跳过。" if is_skipped else f"回答共{len(text)}字。"
         )
+        followup = "" if (has_digit or is_skipped) else "补充具体结果"
+        return dict(
+            accuracy=0 if is_skipped else 60,
+            clarity=0 if is_skipped else min(90, 35 + len(text)),
+            depth=depth,
+            evidence=evidence,
+            suggestion="尝试用背景、行动、结果三个部分描述个人贡献，并加入可验证的数据。",
+            followup=followup,
+        )
+    # Report
     return dict(
         summary="这是本地演练样例，分数仅用于验证报告流程，不代表能力评估。",
         strengths=[],

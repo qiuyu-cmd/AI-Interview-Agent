@@ -1,18 +1,34 @@
-"""HR operations. Resume versions are append-only. No client-selected user scopes."""
+"""HR 操作：候选人管理、简历版本（只增不改）与面试任务发布。"""
 
-import io, time, uuid, zipfile
+import io
+import time
+import uuid
+import zipfile
 from pathlib import Path
-from fastapi import APIRouter, HTTPException, Request, Depends
+
+from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.concurrency import run_in_threadpool
 from pydantic import BaseModel, ConfigDict, Field
-from sqlalchemy import text, func, select
+from sqlalchemy import func, select, text
 from sqlalchemy.orm import Session
-from database.store import engine, Person, Resume
+
+from database.store import Person, Resume, engine
+
 from . import auth
 from .schemas import Setup
 
+# 简历上传与解析的限制。
+MAX_UPLOAD_BYTES = 5 * 1024 * 1024  # 上传体积上限 5 MB
+MAX_DOCX_BYTES = 8 * 1024 * 1024  # docx 解压后 document.xml 上限
+MAX_PDF_PAGES = 20  # PDF 页数上限
+MAX_CONTENT_CHARS = 20_000  # 提取文本长度上限
+ALLOWED_EXTENSIONS = {".pdf", ".docx", ".txt"}
+
+DOCX_NAMESPACE = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
+
 
 def hr(request: Request):
+    """要求当前身份是 HR，否则 403。"""
     if request.state.role != "hr":
         raise HTTPException(403, "仅 HR 可以执行此操作")
 
@@ -28,14 +44,20 @@ class PersonInput(BaseModel):
 class ResumeInput(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
     filename: str = Field(default="粘贴文本", min_length=1, max_length=180)
-    content: str = Field(min_length=1, max_length=20000)
+    content: str = Field(min_length=1, max_length=MAX_CONTENT_CHARS)
 
 
 def candidates(space):
-    return {u: n for u, (n, r) in auth.accounts(space).items() if r == "candidate"}
+    """该空间下的候选人 {uid: name}。"""
+    return {
+        uid: name
+        for uid, (name, role) in auth.accounts(space).items()
+        if role == "candidate"
+    }
 
 
 def assert_candidate(space, uid):
+    """确认候选人存在，返回其名字；不存在即 404。"""
     name = candidates(space).get(uid)
     if not name:
         raise HTTPException(404, "找不到该候选人")
@@ -44,11 +66,17 @@ def assert_candidate(space, uid):
 
 @router.get("/candidates")
 def people(request: Request):
+    """候选人列表及各自的简历版本。"""
     space = request.state.space
-    result = {u: dict(id=u, name=n, versions=[]) for u, n in candidates(space).items()}
+    result = {
+        uid: dict(id=uid, name=name, versions=[])
+        for uid, name in candidates(space).items()
+    }
     with Session(engine) as db:
         for v in db.scalars(
-            select(Resume).where(Resume.space == space).order_by(Resume.version.desc())
+            select(Resume)
+            .where(Resume.space == space)
+            .order_by(Resume.version.desc())
         ):
             if v.person in result:
                 result[v.person]["versions"].append(
@@ -64,6 +92,7 @@ def people(request: Request):
 
 @router.post("/candidates")
 def add(request: Request, body: PersonInput):
+    """新增候选人。"""
     uid = "c_" + uuid.uuid4().hex
     with Session(engine) as db, db.begin():
         db.add(Person(id=uid, space=request.state.space, name=body.name))
@@ -71,41 +100,43 @@ def add(request: Request, body: PersonInput):
 
 
 def extract(raw, suffix):
+    """从上传文件中提取纯文本。加密 PDF、超大文件一律拒绝。"""
     if suffix == ".txt":
         try:
             content = raw.decode("utf-8-sig")
         except UnicodeError:
             content = raw.decode("gb18030")
     elif suffix == ".docx":
-        from defusedxml.ElementTree import fromstring
+        from defusedxml.ElementTree import fromstring  # 防 XXE
 
-        with zipfile.ZipFile(io.BytesIO(raw)) as z:
-            item = z.getinfo("word/document.xml")
-            if item.file_size > 8 * 1024 * 1024:
-                raise ValueError()
-            root = fromstring(z.read(item))
-        ns = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
+        with zipfile.ZipFile(io.BytesIO(raw)) as archive:
+            item = archive.getinfo("word/document.xml")
+            if item.file_size > MAX_DOCX_BYTES:
+                raise ValueError("docx too large")
+            root = fromstring(archive.read(item))
         content = "\n".join(
-            "".join(t.text or "" for t in p.iter(ns + "t")) for p in root.iter(ns + "p")
+            "".join(t.text or "" for t in p.iter(DOCX_NAMESPACE + "t"))
+            for p in root.iter(DOCX_NAMESPACE + "p")
         )
     else:
         from pypdf import PdfReader
 
         pdf = PdfReader(io.BytesIO(raw))
-        if pdf.is_encrypted or len(pdf.pages) > 20:
-            raise ValueError()
+        if pdf.is_encrypted or len(pdf.pages) > MAX_PDF_PAGES:
+            raise ValueError("encrypted or too many pages")
         content = "\n".join(page.extract_text() or "" for page in pdf.pages)
     return content.replace("\x00", "").strip()
 
 
 @router.post("/extract")
 async def preview(request: Request, filename: str):
+    """流式接收并解析简历上传，返回提取文本供预览。"""
     ext = Path(filename).suffix.lower()
-    if ext not in {".pdf", ".docx", ".txt"}:
+    if ext not in ALLOWED_EXTENSIONS:
         raise HTTPException(415, "请选择 PDF、DOCX 或 TXT 文件")
     data = bytearray()
     async for chunk in request.stream():
-        if len(data) + len(chunk) > 5 * 1024 * 1024:
+        if len(data) + len(chunk) > MAX_UPLOAD_BYTES:
             raise HTTPException(413, "简历不可超过 5 MB")
         data.extend(chunk)
     try:
@@ -116,26 +147,25 @@ async def preview(request: Request, filename: str):
         ) from None
     if not content:
         raise HTTPException(422, "没有提取到文字。扫描件请先转成文本再粘贴。")
-    if len(content) > 20000:
+    if len(content) > MAX_CONTENT_CHARS:
         raise HTTPException(422, "简历超过 2 万字，请精简后粘贴。")
     return {"content": content}
 
 
 @router.post("/candidates/{uid}/resumes")
 def save_resume(uid: str, body: ResumeInput, request: Request):
+    """追加一个简历版本。版本号只增不减，旧版本永久保留。"""
     space = request.state.space
     assert_candidate(space, uid)
     rid = uuid.uuid4().hex
     with Session(engine) as db, db.begin():
-        db.execute(text("BEGIN IMMEDIATE"))
-        version = 1 + (
-            db.scalar(
-                select(func.max(Resume.version)).where(
-                    Resume.space == space, Resume.person == uid
-                )
+        db.execute(text("BEGIN IMMEDIATE"))  # 串行化版本号分配，防止并发重复
+        current_max = db.scalar(
+            select(func.max(Resume.version)).where(
+                Resume.space == space, Resume.person == uid
             )
-            or 0
         )
+        version = 1 + (current_max or 0)
         db.add(
             Resume(
                 id=rid,
@@ -152,6 +182,7 @@ def save_resume(uid: str, body: ResumeInput, request: Request):
 
 @router.get("/candidates/{uid}/resumes/{rid}")
 def read_resume(uid: str, rid: str, request: Request):
+    """按 (space, person, id) 三重定位读取简历，防止跨候选人越权。"""
     with Session(engine) as db:
         v = db.scalar(
             select(Resume).where(
@@ -166,7 +197,12 @@ def read_resume(uid: str, rid: str, request: Request):
 
 
 def publish(body: Setup, request: Request):
-    from database import store
+    """发布面试任务：冻结简历版本、能力清单与任务指纹。
+
+    发布后 setup 不可再改；grants 在此刻定型，后续 HR 改配置不影响本场。
+    """
+    from database import store  # 延迟导入避免循环依赖
+    from security.policy import fingerprint, task_scopes
 
     space = request.state.space
     uid = body.candidate_id
@@ -196,8 +232,6 @@ def publish(body: Setup, request: Request):
         status="published",
         report=None,
     )
-    from security.policy import task_scopes, fingerprint
-
     state["grants"] = task_scopes(state)
     state["task_version"] = fingerprint(state)
     store.save(state)

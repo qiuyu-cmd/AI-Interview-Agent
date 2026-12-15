@@ -1,61 +1,79 @@
-"""Browser-facing API for the local interview application."""
+"""浏览器端 API：面试会话、候选人管理、审计查询与报告导出的 HTTP 入口。
+
+中间件承担三层职责：来源校验（防跨站）、身份识别、按路径映射权限并调用 PDP。
+"""
 
 import uuid
-from pydantic import BaseModel, ConfigDict, StrictBool
-from security.policy import disabled
-from security import policy
-from tools.executor import invoke
-from . import recruiting
+
 from fastapi import Depends, FastAPI, HTTPException, Request, Response
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, ConfigDict, StrictBool
+
 from database import store
-from .settings import ROOT, MODEL, KEY, config
-from . import auth, service, rooms
-from .schemas import Setup, Submit
+from security import policy
+from security.policy import disabled
+from tools.executor import invoke
 from tools.registry import REGISTRY, TOOLS
+
+from . import auth, recruiting, rooms, service
+from .schemas import Setup, Submit
+from .settings import KEY, MODEL, ROOT, config
+
+# 允许发起 POST 的前端来源；其余一律 403（简单 CSRF 防线）。
+ALLOWED_ORIGINS = (
+    None,
+    "http://127.0.0.1:8765",
+    "http://localhost:8765",
+    "http://127.0.0.1:5173",
+)
+
+# 角色到默认权限的映射；个别路径会在中间件里覆写。
+ROLE_PERMISSIONS = {
+    "candidate": "interview.take",
+    "hr": "hiring.manage",
+}
+
+# 不需要 PDP 决策的公开路径。
+PUBLIC_PATHS = ("/api/session",)
 
 app = FastAPI(title="回声面试")
 app.include_router(recruiting.router)
 
 
+def _permission_for(path, method, role):
+    """按请求路径与角色推导所需的 OPA 权限。"""
+    if path == "/api/hr/access":
+        return "policy.manage"
+    if path.startswith("/api/hr/") or (path == "/api/interviews" and method == "POST"):
+        return "hiring.manage"
+    if path.endswith("/traces"):
+        return "audit.read"
+    if path.endswith("/export"):
+        return "report.export"
+    if path.endswith(("/start", "/voice", "/answer", "/end")):
+        return "interview.take"
+    return ROLE_PERMISSIONS[role]
+
+
 @app.middleware("http")
 async def browser(request: Request, call_next):
-    if request.method == "POST" and request.headers.get("origin") not in (
-        None,
-        "http://127.0.0.1:8765",
-        "http://localhost:8765",
-        "http://127.0.0.1:5173",
-    ):
+    """来源校验 → 身份识别 → 权限决策 → 注入 principal 上下文。"""
+    if request.method == "POST" and request.headers.get("origin") not in ALLOWED_ORIGINS:
         return Response(status_code=403)
     try:
         auth.identify(request)
     except HTTPException as exc:
         return JSONResponse({"detail": exc.detail}, status_code=exc.status_code)
+
     path = request.url.path
     role = request.state.role
-    permission = {
-        "candidate": "interview.take",
-        "hr": "hiring.manage",
-    }[role]
-    if path == "/api/hr/access":
-        permission = "policy.manage"
-    elif path.startswith("/api/hr/") or (
-        path == "/api/interviews" and request.method == "POST"
-    ):
-        permission = "hiring.manage"
-    elif path.endswith("/traces"):
-        permission = "audit.read"
-    elif path.endswith("/export"):
-        permission = "report.export"
-    elif path.endswith(("/start", "/voice", "/answer", "/end")):
-        permission = "interview.take"
-    if (
-        path.startswith("/api/")
-        and path != "/api/session"
-        and (path != "/api/status" or role == "hr")
-    ):
-        from fastapi.concurrency import run_in_threadpool
+    permission = _permission_for(path, request.method, role)
+
+    # 除公开路径与候选人状态页外，所有 API 都过 PDP。
+    is_public = path in PUBLIC_PATHS or (path == "/api/status" and role != "hr")
+    if path.startswith("/api/") and not is_public:
+        from fastapi.concurrency import run_in_threadpool  # 避免循环依赖
 
         verdict = await run_in_threadpool(
             policy.api_check,
@@ -65,14 +83,12 @@ async def browser(request: Request, call_next):
             permission,
         )
         if verdict["decision"] != "allow":
+            is_pdp_down = verdict["reason"] == "pdp_unavailable"
             return JSONResponse(
-                {
-                    "detail": "授权服务不可用"
-                    if verdict["reason"] == "pdp_unavailable"
-                    else "当前身份无权操作"
-                },
-                status_code=503 if verdict["reason"] == "pdp_unavailable" else 403,
+                {"detail": "授权服务不可用" if is_pdp_down else "当前身份无权操作"},
+                status_code=503 if is_pdp_down else 403,
             )
+
     token = policy.principal.set(
         dict(
             user=request.state.user,
@@ -87,6 +103,7 @@ async def browser(request: Request, call_next):
         response = await call_next(request)
     finally:
         policy.principal.reset(token)
+
     if request.url.path == "/" or request.url.path.startswith("/api"):
         auth.attach(request, response)
         response.headers["cache-control"] = "no-store"
@@ -106,9 +123,10 @@ def switch(body: auth.Login, request: Request):
 
 @app.get("/api/status")
 def health(request: Request):
+    """系统状态。仅 HR 可见工具注册表与被禁用清单。"""
     is_hr = request.state.role == "hr"
     blocked = (
-        {a: disabled(auth.workspace_for(request.state.space), a) for a in TOOLS}
+        {actor: disabled(auth.workspace_for(request.state.space), actor) for actor in TOOLS}
         if is_hr
         else {}
     )
@@ -119,14 +137,15 @@ def health(request: Request):
         configured=bool(KEY),
         default_mode=config.get("INTERVIEW_MODE", "live") if KEY else "local",
         tools={
-            k: dict(
-                scope=v[0],
-                blocked=[a for a in blocked if k in blocked[a]],
-                side_effect=v[1],
-                resource_type="interview",
-                agents=sorted(actor for actor, t in TOOLS.items() if k in t),
+            name: dict(
+                scope=spec.scope,
+                blocked=[a for a in blocked if name in blocked[a]],
+                side_effect=spec.side_effect.value,
+                resource=spec.resource.kind.value,
+                resource_scope=spec.resource.pattern,
+                agents=sorted(a for a, t in TOOLS.items() if name in t),
             )
-            for k, v in REGISTRY.items()
+            for name, spec in REGISTRY.items()
             if is_hr
         },
     )
@@ -141,10 +160,9 @@ class Access(BaseModel):
 
 @app.post("/api/hr/access", dependencies=[Depends(recruiting.hr)])
 def access(body: Access, request: Request):
-    if (
-        body.tool not in TOOLS.get(body.actor, set())
-        or REGISTRY[body.tool][1] != "none"
-    ):
+    """HR 开关某个代理的只读工具。写工具不在可调整范围内。"""
+    is_readonly_tool = REGISTRY[body.tool].origin.value == "none"
+    if body.tool not in TOOLS.get(body.actor, set()) or not is_readonly_tool:
         raise HTTPException(400, "仅可调整已有的模型只读工具权限")
     attrs = dict(
         workspace=auth.workspace_for(request.state.space),
@@ -162,37 +180,42 @@ def access(body: Access, request: Request):
 
 
 def owners(request):
+    """当前请求可见的候选人 {owner: (user_id, name)}。HR 看全部，候选人只看自己。"""
     space = request.state.space
     people = recruiting.candidates(space)
+    is_hr = request.state.role == "hr"
     return {
-        auth.owner_for(space, u): (u, n)
-        for u, n in people.items()
-        if request.state.role == "hr" or u == request.state.user
+        auth.owner_for(space, uid): (uid, name)
+        for uid, name in people.items()
+        if is_hr or uid == request.state.user
     }
 
 
 def scoped(sid, request):
+    """按请求者可见范围加载面试状态；不可见即 404。"""
     table = store.Interview
     with store.engine.connect() as db:
-        s = db.scalar(
+        state = db.scalar(
             store.select(table.state).where(
                 table.id == sid, table.owner.in_(list(owners(request)))
             )
         )
-    if not s:
+    if not state:
         raise HTTPException(404, "找不到本场面试")
-    return s
+    return state
 
 
 def get(sid, request):
+    """候选人视角加载自己的面试状态。"""
     auth.candidate(request)
-    s = store.load(sid, request.state.owner)
-    if not s:
+    state = store.load(sid, request.state.owner)
+    if not state:
         raise HTTPException(404, "找不到本场面试")
-    return s
+    return state
 
 
 async def process(task):
+    """统一的工作流执行包装：把各类异常映射为合适的 HTTP 状态码。"""
     try:
         return service.public(await task)
     except store.Conflict as exc:
@@ -206,34 +229,35 @@ async def process(task):
 
 @app.get("/api/interviews")
 def history(request: Request):
+    """当前请求者可见的面试列表。HR 额外看到简历版本与分数。"""
     people = owners(request)
     table = store.Interview
     rows = []
     with store.engine.connect() as db:
-        for s in db.scalars(
+        for state in db.scalars(
             store.select(table.state)
             .where(table.owner.in_(list(people)))
             .order_by(table.created.desc())
         ):
-            uid, name = people[s["owner"]]
+            uid, name = people[state["owner"]]
             row = dict(
-                id=s["id"],
+                id=state["id"],
                 user_id=uid,
                 candidate_name=name,
-                status=s["status"],
-                created=s["created"],
-                deadline=s.get("deadline"),
-                count=len(s["answers"]),
-                total=s["setup"]["count"],
+                status=state["status"],
+                created=state["created"],
+                deadline=state.get("deadline"),
+                count=len(state["answers"]),
+                total=state["setup"]["count"],
                 **{
-                    k: s["setup"].get(k)
+                    k: state["setup"].get(k)
                     for k in ("position", "mode", "scheduled_at", "duration")
                 },
             )
             if request.state.role == "hr":
                 row.update(
-                    resume_version=s.get("resume_version"),
-                    score=(s.get("report") or {}).get("score"),
+                    resume_version=state.get("resume_version"),
+                    score=(state.get("report") or {}).get("score"),
                 )
             rows.append(row)
     return rows
@@ -252,42 +276,48 @@ async def start(sid: str, request: Request):
     return await process(service.start(sid, request.state.owner))
 
 
+# HR 查看面试详情时返回的字段；简历原文永不出现在此。
+HR_INTERVIEW_FIELDS = (
+    "id",
+    "created",
+    "task_id",
+    "user_id",
+    "candidate_name",
+    "resume_version",
+    "resume_filename",
+    "started_at",
+    "deadline",
+    "status",
+)
+
+
 @app.get("/api/interviews/{sid}")
 def fetch(sid: str, request: Request):
     if request.state.role == "hr":
-        s = scoped(sid, request)
-        result = {
-            k: s[k]
-            for k in (
-                "id",
-                "created",
-                "task_id",
-                "user_id",
-                "candidate_name",
-                "resume_version",
-                "resume_filename",
-                "started_at",
-                "deadline",
-                "status",
-            )
-            if k in s
+        state = scoped(sid, request)
+        result = {k: state[k] for k in HR_INTERVIEW_FIELDS if k in state}
+        # setup 里剔除简历原文，HR 只见元信息。
+        result["setup"] = {
+            k: v for k, v in state["setup"].items() if k != "resume"
         }
-        result["setup"] = {k: v for k, v in s["setup"].items() if k != "resume"}
-        if s["status"] == "done":
-            result.update(report=s["report"], answers=s["answers"])
+        if state["status"] == "done":
+            result.update(report=state["report"], answers=state["answers"])
         return result
     return service.public(get(sid, request))
 
 
 @app.get("/api/interviews/{sid}/traces", dependencies=[Depends(recruiting.hr)])
 def traces(sid: str, request: Request):
+    """审计轨迹查询。工具类记录补充其 scope 与代理标识。"""
     scoped(sid, request)
     return [
         row
         | {
-            "scope": REGISTRY[row["operation"]][0]
-            if row["kind"] == "tool" and row["operation"] in REGISTRY
-            else None,
+            "scope": (
+                REGISTRY[row["operation"]].scope
+                if row["kind"] == "tool" and row["operation"] in REGISTRY
+                else None
+            ),
             "session_id": sid,
             "agent_id": row["actor"],
         }
@@ -296,6 +326,7 @@ def traces(sid: str, request: Request):
 
 
 async def advance(sid, request, answer=None):
+    """答题或结束的公共推进逻辑。"""
     auth.candidate(request)
     get(sid, request)
     return await process(service.advance(sid, request.state.owner, answer))
@@ -313,15 +344,20 @@ async def end(sid: str, request: Request):
 
 @app.post("/api/interviews/{sid}/export", dependencies=[Depends(recruiting.hr)])
 async def download(sid: str, request: Request):
-    s = scoped(sid, request)
-    if s["status"] != "done":
+    """导出面试报告。走完整的 export 授权链：执行上下文 + 工具授权。"""
+    state = scoped(sid, request)
+    if state["status"] != "done":
         raise HTTPException(409, "面试尚未结束")
-    if s.get("workspace") != policy.principal.get()["workspace"]:
+    if state.get("workspace") != policy.principal.get()["workspace"]:
         raise HTTPException(403, "任务没有有效的工作区绑定")
-    state = s | dict(initiator=request.state.user, trace_id=uuid.uuid4().hex)
+    export_state = state | dict(
+        initiator=request.state.user, trace_id=uuid.uuid4().hex
+    )
     try:
-        with policy.execution(state, "export"), policy.acting(state, "session_service"):
-            data = await invoke(state, "session_service", "export_report")
+        with policy.execution(export_state, "export"), policy.acting(
+            export_state, "session_service"
+        ):
+            data = await invoke(export_state, "session_service", "export_report")
     except PermissionError as exc:
         if str(exc) == "pdp_unavailable":
             raise HTTPException(503, "授权服务不可用") from exc
@@ -335,15 +371,18 @@ async def download(sid: str, request: Request):
 
 @app.post("/api/interviews/{sid}/voice")
 async def join(sid: str, request: Request):
-    s = get(sid, request)
-    if s["status"] != "active" or service.expired(s):
+    """加入语音面试房间。"""
+    state = get(sid, request)
+    if state["status"] != "active" or service.expired(state):
         raise HTTPException(409, "面试已结束")
     try:
         return await rooms.dispatch(sid, request.state.expires_at)
-    except Exception as e:
-        print("dispatch failed", type(e).__name__)
+    except Exception as exc:
+        print("dispatch failed", type(exc).__name__)
         raise HTTPException(503, "语音调度失败，请检查 LiveKit 服务") from None
 
 
 if (ROOT / "frontend/dist").exists():
-    app.mount("/", StaticFiles(directory=ROOT / "frontend/dist", html=True), name="ui")
+    app.mount(
+        "/", StaticFiles(directory=ROOT / "frontend/dist", html=True), name="ui"
+    )

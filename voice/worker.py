@@ -1,16 +1,36 @@
-"""Room job. The browser can control playback but cannot supply speech or tool calls."""
+"""语音房间 job。浏览器可以控制播放，但不能注入语音或工具调用。
 
-import asyncio, contextlib, json, time, logging
+音频链路：候选人麦克风 → STT 识别 → 工作流答题 → TTS 播报。
+所有状态变更都经 adapter（即授权 API），worker 本身无写入路径。
+"""
+
+import asyncio
+import contextlib
+import json
+import logging
+import time
+
 from livekit import rtc
 from livekit.agents import Agent, AgentSession
 from livekit.agents.voice.room_io import RoomOptions
+
+from database import store
+
+from .adapter import InterviewAdapter
 from .stt import Recognizer
 from .tts import frames, synthesize
-from .adapter import InterviewAdapter
-from database import store
+
+STT_SAMPLE_RATE = 16_000  # 识别器采样率
+STT_MIN_BUFFER = 3_200  # 累积到该字节数才喂给识别器
+METER_INTERVAL = 0.18  # 音量上报间隔（秒）
+FINISH_DELAY = 0.24  # finish 命令后的等待尾巴（秒）
+WAIT_PARTICIPANT_TIMEOUT = 40  # 等待候选人入房超时（秒）
+MAX_SESSION_SECONDS = 3_600  # 单房间最长存活时间（秒）
 
 
 class Worker:
+    """一个语音房间的完整生命周期管理。"""
+
     def __init__(self, ctx):
         self.ctx = ctx
         self.room = ctx.room
@@ -18,21 +38,23 @@ class Worker:
         self.session = AgentSession()
         self.done = asyncio.Event()
         self.running = set()
-        self.reply = None
-        self.rec = None
+        self.reply = None  # 当前播报任务
+        self.rec = None  # 当前识别器
         self.ready = self.auto = self.busy = False
-        self.commands = asyncio.Lock()
-        self.rec_lock = asyncio.Lock()
-        self.counter = 0
+        self.commands = asyncio.Lock()  # 串行处理控制命令
+        self.rec_lock = asyncio.Lock()  # 保护识别器缓冲区
+        self.counter = 0  # 播报版本号，用于打断判定
         self.turn = 0
 
     def spawn(self, fn):
+        """启动后台任务并跟踪，任务结束后自动清理。"""
         task = asyncio.create_task(fn)
         self.running.add(task)
         task.add_done_callback(self.running.discard)
         return task
 
     async def send(self, event, text=""):
+        """向候选人推送一个控制事件。"""
         if self.done.is_set():
             return
         await self.room.local_participant.publish_data(
@@ -43,6 +65,7 @@ class Worker:
         )
 
     async def stop_speech(self):
+        """打断当前播报：版本号自增使旧播报的后续步骤全部失效。"""
         self.counter += 1
         if self.reply and not self.reply.done():
             self.reply.cancel()
@@ -51,13 +74,17 @@ class Worker:
         self.reply = None
 
     async def speak(self, text, number):
+        """合成并播报一段文本；播报前校验版本号防止过期播报。"""
         try:
             await self.send("speaking")
             pcm = await synthesize(text)
             if self.counter != number:
-                return
+                return  # 已被更新的打断取代
             handle = self.session.say(
-                text, audio=frames(pcm), allow_interruptions=True, add_to_chat_ctx=False
+                text,
+                audio=frames(pcm),
+                allow_interruptions=True,
+                add_to_chat_ctx=False,
             )
             await handle.wait_for_playout()
             if self.counter == number:
@@ -66,10 +93,12 @@ class Worker:
             await self.send("tts_error")
 
     def play(self, state):
+        """状态为 active 时播报最新问题。"""
         if state["status"] == "active":
             self.reply = self.spawn(self.speak(state["question"], self.counter))
 
     async def finish(self, rec):
+        """收尾一轮识别：取最终文本并经授权 API 提交答案。"""
         if rec is None or self.rec is not rec:
             return
         self.rec = None
@@ -82,17 +111,20 @@ class Worker:
         try:
             await self.send("processing", text)
             state = await self.adapter.answer(text, self.turn)
-            # Only report that a snapshot changed. Resume/report data comes from the authorized API.
+            # 只报告快照状态变化；续跑与报告数据一律走授权 API。
             await self.send("updated", state["status"])
             self.play(state)
-        except Exception as e:
-            logging.warning("automatic turn failed %s", type(e).__name__)
+        except Exception as exc:
+            logging.warning("automatic turn failed %s", type(exc).__name__)
             await self.send("turn_error", text)
         finally:
             self.busy = False
 
     async def listen(self, track):
-        stream = rtc.AudioStream(track, sample_rate=16000, num_channels=1)
+        """消费候选人音频轨道：缓冲、识别、上报音量与部分结果。"""
+        stream = rtc.AudioStream(
+            track, sample_rate=STT_SAMPLE_RATE, num_channels=1
+        )
         meter = 0
         try:
             async for event in stream:
@@ -104,16 +136,17 @@ class Worker:
                 async with self.rec_lock:
                     if rec is not self.rec:
                         continue
-                    if len(rec.buf) + len(data) < 3200:
+                    if len(rec.buf) + len(data) < STT_MIN_BUFFER:
                         rec.buf.extend(data)
                         continue
                     if not await asyncio.to_thread(rec.feed, data):
                         continue
                 if rec is not self.rec:
                     continue
-                if time.monotonic() - meter > 0.18:
+                if time.monotonic() - meter > METER_INTERVAL:
                     meter = time.monotonic()
                     self.spawn(self.send("meter", str(rec.level)))
+                # 检测到说话起始且正在播报：打断（barge-in）。
                 if rec.onset and self.reply and not self.reply.done():
                     await self.stop_speech()
                     await self.send("listening")
@@ -127,6 +160,7 @@ class Worker:
             await stream.aclose()
 
     async def command(self, packet):
+        """处理候选人发来的控制命令。只认 candidate 身份与 interview 主题。"""
         if (
             not packet.participant
             or packet.participant.identity != "candidate"
@@ -165,15 +199,17 @@ class Worker:
                         await self.send("listening")
                 if op == "finish":
                     rec = self.rec
-                    await asyncio.sleep(0.24)
+                    await asyncio.sleep(FINISH_DELAY)
                     self.spawn(self.finish(rec))
         except store.Conflict:
             await self.send("offline")
             self.done.set()
         except (ValueError, TypeError):
-            return
+            return  # 畸形命令静默丢弃
 
     async def run(self):
+        """房间主循环：挂事件 → 启动会话 → 等候选人 → 收尾清理。"""
+
         @self.room.on("track_subscribed")
         def subscribed(track, pub, participant):
             if (
@@ -211,10 +247,10 @@ class Worker:
                 record=False,
             )
             self.ready = True
-            async with asyncio.timeout(40):
+            async with asyncio.timeout(WAIT_PARTICIPANT_TIMEOUT):
                 await self.ctx.wait_for_participant(identity="candidate")
             await self.send("ready")
-            await asyncio.wait_for(self.done.wait(), 3600)
+            await asyncio.wait_for(self.done.wait(), MAX_SESSION_SECONDS)
         except TimeoutError:
             pass
         finally:

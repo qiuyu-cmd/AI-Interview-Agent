@@ -1,88 +1,101 @@
-"""Shared application service called by HTTP and LiveKit jobs."""
+"""HTTP 与 LiveKit 任务共用的应用服务层：启动、推进、状态投影。"""
 
-import time, asyncio
+import asyncio
+import time
+
 from database import store
 from graph.checkpoint import run
 
+# 单轮工作流的最长执行时间（秒）；超时视为失败。
+RUN_TIMEOUT_SECONDS = 115
 
-def public(s):
-    # Explicit candidate projection. Never expose a report, rubric, or past evaluations.
-    out = {
-        k: s[k]
-        for k in (
-            "id",
-            "status",
-            "created",
-            "started_at",
-            "deadline",
-            "index",
-            "followup",
-            "candidate_name",
-        )
-        if k in s
-    }
+# 候选人可见的状态字段。报告、评分标准、历史评估绝不外泄。
+CANDIDATE_FIELDS = (
+    "id",
+    "status",
+    "created",
+    "started_at",
+    "deadline",
+    "index",
+    "followup",
+    "candidate_name",
+)
+CANDIDATE_SETUP_FIELDS = ("position", "count", "mode", "duration", "scheduled_at")
+ANSWER_FIELDS = ("question", "answer", "index", "followup")
+
+
+def public(state):
+    """面向候选人的显式字段投影；只暴露进行中必需的信息。"""
+    out = {k: state[k] for k in CANDIDATE_FIELDS if k in state}
     out["setup"] = {
-        k: s["setup"][k]
-        for k in ("position", "count", "mode", "duration", "scheduled_at")
-        if k in s["setup"]
+        k: state["setup"][k] for k in CANDIDATE_SETUP_FIELDS if k in state["setup"]
     }
-    if s["status"] == "active":
-        out["question"] = s["question"]
+    if state["status"] == "active":
+        out["question"] = state["question"]
         out["answers"] = [
-            {k: a[k] for k in ("question", "answer", "index", "followup")}
-            for a in s["answers"]
+            {k: a[k] for k in ANSWER_FIELDS} for a in state["answers"]
         ]
     return out
 
 
-def expired(s):
-    return bool(s.get("deadline") and int(time.time() * 1000) >= s["deadline"])
+def expired(state):
+    """面试是否已过截止时间。"""
+    deadline = state.get("deadline")
+    return bool(deadline and int(time.time() * 1000) >= deadline)
 
 
 async def start(sid, owner):
+    """启动一场已发布的面试；过期未开始的直接收尾。"""
     lease = store.claim(sid)
     try:
-        s = store.load(sid, owner)
-        if not s:
+        state = store.load(sid, owner)
+        if not state:
             raise store.Conflict("未找到分配的任务")
-        if s["status"] == "active":
-            if expired(s):
-                state = await asyncio.wait_for(run(s, "end"), 115)
-                store.save(state, len(s["answers"]) + 1, lease)
-                return state
-            return s
-        if s["status"] != "published":
+        if state["status"] == "active":
+            if expired(state):
+                # 已过期：强制走 end 事件收尾，不再继续答题。
+                final = await asyncio.wait_for(run(state, "end"), RUN_TIMEOUT_SECONDS)
+                store.save(final, len(state["answers"]) + 1, lease)
+                return final
+            return state
+        if state["status"] != "published":
             raise store.Conflict("此面试已完成")
-        if (s["setup"].get("scheduled_at") or 0) > time.time() * 1000:
+        scheduled_at = state["setup"].get("scheduled_at") or 0
+        if scheduled_at > time.time() * 1000:
             raise store.Conflict("还未到开始时间")
-        s = await asyncio.wait_for(run(s, "start"), 115)
-        s["started_at"] = int(time.time() * 1000)
-        s["deadline"] = s["started_at"] + s["setup"]["duration"] * 60000
-        store.save(s, 0, lease)
-        return s
+        state = await asyncio.wait_for(run(state, "start"), RUN_TIMEOUT_SECONDS)
+        state["started_at"] = int(time.time() * 1000)
+        state["deadline"] = state["started_at"] + state["setup"]["duration"] * 60_000
+        store.save(state, 0, lease)
+        return state
     finally:
         store.release(sid, lease)
 
 
 async def advance(sid, owner, answer=None, *, room=None):
+    """推进一轮：有答案则答题，无答案则结束。
+
+    乐观锁期望版本 = 当前轮数 +（已开始 ? 1 : 0），与 save 的语义对齐。
+    """
     lease = store.claim(sid)
     try:
-        s = store.by_room(room) if room else store.load(sid, owner)
-        if not s or s["id"] != sid or s["owner"] != owner:
+        state = store.by_room(room) if room else store.load(sid, owner)
+        if not state or state["id"] != sid or state["owner"] != owner:
             raise store.Conflict("会话已失效")
-        if s["status"] == "published":
+        if state["status"] == "published":
             raise store.Conflict("面试尚未开始")
-        if expired(s):
-            answer = None
-        turn = len(s["answers"])
+        if expired(state):
+            answer = None  # 过期后不再接受新答案，转为收尾
+        turn = len(state["answers"])
         if answer and answer.turn != turn:
             raise store.Conflict("本轮已处理，请重新加载面试")
-        if s["status"] == "done":
-            return s
-        state = await asyncio.wait_for(
-            run(s, "answer" if answer else "end", answer.answer if answer else ""), 115
-        )
-        store.save(state, turn + int("started_at" in s), lease, room)
-        return state
+        if state["status"] == "done":
+            return state
+        text = answer.answer if answer else ""
+        event = "answer" if answer else "end"
+        final = await asyncio.wait_for(run(state, event, text), RUN_TIMEOUT_SECONDS)
+        expected_version = turn + int("started_at" in state)
+        store.save(final, expected_version, lease, room)
+        return final
     finally:
         store.release(sid, lease)

@@ -1,0 +1,27 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "model": "my-gateway/Qwen4-35B-A3B-FP8",
+  "compaction": {
+    "auto": true,
+    "keep": { "tokens": 4000 },
+    "buffer": "10%"
+  },
+  "providers": {
+    "ncs-gateway": {
+      "models": {
+        "Qwen3.8-27B-FP8": {
+          "name": "Qwen3.8-27B-FP8",
+          "limit": {
+            "context": 32768,
+            "output": 2048
+          },
+          "variants": [
+            { "id": "low" },
+            { "id": "medium" },
+            { "id": "high" }
+          ]
+        }
+      }
+    }
+  }
+}
