@@ -1,0 +1,294 @@
+<mxfile host="65bd71144e">
+    <diagram id="project-arch" name="项目架构图">
+        <mxGraphModel dx="990" dy="325" grid="0" gridSize="10" guides="1" tooltips="1" connect="1" arrows="1" fold="1" page="1" pageScale="1" pageWidth="1500" pageHeight="980" math="0" shadow="0">
+            <root>
+                <mxCell id="0"/>
+                <mxCell id="1" parent="0"/>
+                <mxCell id="hr" parent="1" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#dae8fc;strokeColor=#6c8ebf;fontSize=12;" value="HR 配置平台&#xa;React + Ant Design 5&#xa;上传 CV / JD · 配置语言/时长/难度&#xa;预览提问计划 · 生成邀请链接&#xa;面试监控 · 报告审阅" vertex="1">
+                    <mxGeometry height="110" width="290" x="40" y="40" as="geometry"/>
+                </mxCell>
+                <mxCell id="cand" parent="1" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#dae8fc;strokeColor=#6c8ebf;fontSize=12;" value="求职者面试页&#xa;React + @livekit/components-react&#xa;邀请链接进入 · 设备检测 · 知情同意&#xa;静态头像+说话动效 · 实时字幕/进度" vertex="1">
+                    <mxGeometry height="110" width="300" x="380" y="40" as="geometry"/>
+                </mxCell>
+                <mxCell id="sfu" parent="1" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ffe6cc;strokeColor=#d79b00;fontSize=12;" value="LiveKit SFU（自建 Docker）&#xa;room: itv-{uuid}&#xa;candidate-{uuid} + agent-{uuid}&#xa;Job 派发 → worker&#xa;本地 dev: ws://7880" vertex="1">
+                    <mxGeometry height="110" width="300" x="1100" y="40" as="geometry"/>
+                </mxCell>
+                <mxCell id="api" parent="1" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#d5e8d4;strokeColor=#82b366;verticalAlign=top;fontStyle=1;fontSize=13;" value="后端 API — FastAPI（Python 3.11）" vertex="1">
+                    <mxGeometry height="300" width="780" x="40" y="230" as="geometry"/>
+                </mxCell>
+                <mxCell id="auth" parent="api" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ffffff;strokeColor=#82b366;fontSize=11;" value="Auth&#xa;HR RBAC / 邀请 token" vertex="1">
+                    <mxGeometry height="50" width="190" x="15" y="35" as="geometry"/>
+                </mxCell>
+                <mxCell id="isvc" parent="api" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ffffff;strokeColor=#82b366;fontSize=11;" value="Interview Service&#xa;场次状态机 / 邀请管理" vertex="1">
+                    <mxGeometry height="50" width="190" x="215" y="35" as="geometry"/>
+                </mxCell>
+                <mxCell id="token" parent="api" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ffffff;strokeColor=#82b366;fontSize=11;" value="Token Service&#xa;LiveKit JWT 最小权限" vertex="1">
+                    <mxGeometry height="50" width="190" x="415" y="35" as="geometry"/>
+                </mxCell>
+                <mxCell id="parser" parent="api" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ffffff;strokeColor=#82b366;fontSize=11;" value="CV / JD Parser&#xa;qwen-plus 结构化 + 热词表" vertex="1">
+                    <mxGeometry height="55" width="300" x="15" y="100" as="geometry"/>
+                </mxCell>
+                <mxCell id="report" parent="api" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ffffff;strokeColor=#82b366;fontSize=11;" value="Report Service&#xa;双视图报告：HR 版 / 候选人版" vertex="1">
+                    <mxGeometry height="55" width="430" x="325" y="100" as="geometry"/>
+                </mxCell>
+                <mxCell id="celery" parent="api" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ffffff;strokeColor=#82b366;fontSize=11;" value="异步任务：Celery + Redis&#xa;CV 解析 / 终局报告（qwen-max）" vertex="1">
+                    <mxGeometry height="60" width="300" x="15" y="175" as="geometry"/>
+                </mxCell>
+                <mxCell id="core" parent="api" style="text;html=1;align=left;fontSize=11;fontColor=#666666;" value="packages/core 共享包：Pydantic 模型（Plan / Rubric / TurnNote / Report）— API 与 Worker 同仓共用" vertex="1">
+                    <mxGeometry height="30" width="750" x="15" y="250" as="geometry"/>
+                </mxCell>
+                <mxCell id="worker" parent="1" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#fff2cc;strokeColor=#d6b656;fontSize=12;" value="Agent Worker（独立容器）&#xa;livekit-agents 1.x · 2 进程池预热&#xa;每场面试一个 Job 子进程&#xa;AgentSession 管道 + 多阶段 Workflow&#xa;异步旁路：评分 / 护栏 / 视觉（二期）&#xa;（内部架构见第 2 页）" vertex="1">
+                    <mxGeometry height="150" width="300" x="1100" y="230" as="geometry"/>
+                </mxCell>
+                <mxCell id="qwen" parent="1" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#e1d5e7;strokeColor=#9673a6;fontSize=12;" value="阿里云百炼 DashScope（国内区，一个 API Key）&#xa;STT：qwen3-asr-flash-realtime（流式+热词）&#xa;LLM 对话：qwen-plus / qwen-flash&#xa;TTS：qwen3-tts-flash（流式，中英音色）&#xa;评估：qwen-max · 护栏：qwen-flash&#xa;本地模型（不出网）：Silero VAD + 多语 Turn Detector" vertex="1">
+                    <mxGeometry height="170" width="300" x="1100" y="440" as="geometry"/>
+                </mxCell>
+                <mxCell id="data" parent="1" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#f5f5f5;strokeColor=#666666;fontSize=12;" value="数据层（全部自持）&#xa;PostgreSQL 16：场次 / 计划 / 逐轮笔记 / 报告&#xa;Redis 7：队列 / 缓存 / 会话状态&#xa;MinIO：CV 原文 / 录音（授权）/ 报告文件" vertex="1">
+                    <mxGeometry height="110" width="780" x="40" y="580" as="geometry"/>
+                </mxCell>
+                <mxCell id="obs" parent="1" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#f8cecc;strokeColor=#b85450;fontSize=12;" value="可观测（同机 Docker Compose）&#xa;OTel Collector → Tempo（trace）/ Prometheus（metrics）/ Loki（log）&#xa;Grafana 看板 + 分位数告警 · Langfuse 自托管（LLM token / 成本）" vertex="1">
+                    <mxGeometry height="100" width="780" x="40" y="740" as="geometry"/>
+                </mxCell>
+                <mxCell id="note" parent="1" style="text;html=1;align=left;fontSize=11;fontColor=#666666;" value="部署：单机 Docker Compose（约 10 并发）· api 与 worker 同仓不同容器 · LiveKit 侧只见 UUID，PII 映射留在后端" vertex="1">
+                    <mxGeometry height="30" width="1100" x="40" y="880" as="geometry"/>
+                </mxCell>
+                <mxCell id="e1" edge="1" parent="1" source="hr" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;exitX=0.5;exitY=1;exitDx=0;exitDy=0;entryX=0.25;entryY=0;entryDx=0;entryDy=0;" target="api">
+                    <mxGeometry relative="1" as="geometry"/>
+                </mxCell>
+                <mxCell id="e2" edge="1" parent="1" source="cand" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;exitX=0.5;exitY=1;exitDx=0;exitDy=0;entryX=0.62;entryY=0;entryDx=0;entryDy=0;" target="api">
+                    <mxGeometry relative="1" as="geometry"/>
+                </mxCell>
+                <mxCell id="e3" edge="1" parent="1" source="cand" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;strokeWidth=2;strokeColor=#d79b00;exitX=1;exitY=0.5;exitDx=0;exitDy=0;entryX=0;entryY=0.5;entryDx=0;entryDy=0;" target="sfu">
+                    <mxGeometry relative="1" as="geometry"/>
+                </mxCell>
+                <mxCell id="e4" edge="1" parent="1" source="sfu" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;exitX=0.13;exitY=1;exitDx=0;exitDy=0;entryX=0.13;entryY=0;entryDx=0;entryDy=0;" target="worker">
+                    <mxGeometry relative="1" as="geometry"/>
+                </mxCell>
+                <mxCell id="e5" edge="1" parent="1" source="worker" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;strokeWidth=2;strokeColor=#d79b00;exitX=0.75;exitY=0;exitDx=0;exitDy=0;entryX=0.75;entryY=1;entryDx=0;entryDy=0;" target="sfu">
+                    <mxGeometry relative="1" as="geometry"/>
+                </mxCell>
+                <mxCell id="e6" edge="1" parent="1" source="worker" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;dashed=1;exitX=0;exitY=0.5;exitDx=0;exitDy=0;entryX=1;entryY=0.25;entryDx=0;entryDy=0;" target="api">
+                    <mxGeometry relative="1" as="geometry"/>
+                </mxCell>
+                <mxCell id="e7" edge="1" parent="1" source="worker" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;exitX=0.17;exitY=1;exitDx=0;exitDy=0;entryX=0.17;entryY=0;entryDx=0;entryDy=0;" target="qwen">
+                    <mxGeometry relative="1" as="geometry"/>
+                </mxCell>
+                <mxCell id="e8" edge="1" parent="1" source="api" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;" target="data">
+                    <mxGeometry relative="1" as="geometry"/>
+                </mxCell>
+                <mxCell id="e9" edge="1" parent="1" source="celery" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;dashed=1;strokeColor=#9673a6;exitX=1;exitY=0.5;exitDx=0;exitDy=0;entryX=0;entryY=0.12;entryDx=0;entryDy=0;" target="qwen">
+                    <mxGeometry relative="1" as="geometry"/>
+                </mxCell>
+                <mxCell id="e10" edge="1" parent="1" source="worker" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;dashed=1;strokeColor=#b85450;exitX=1;exitY=0.5;exitDx=0;exitDy=0;entryX=1;entryY=0.5;entryDx=0;entryDy=0;" target="obs">
+                    <mxGeometry relative="1" as="geometry">
+                        <Array as="points">
+                            <mxPoint x="1460" y="305"/>
+                            <mxPoint x="1460" y="790"/>
+                        </Array>
+                    </mxGeometry>
+                </mxCell>
+                <mxCell id="t1" parent="1" style="text;html=1;align=left;fontSize=10;fontColor=#666666;" value="HTTPS（JWT + RBAC）" vertex="1">
+                    <mxGeometry height="25" width="190" x="255" y="178" as="geometry"/>
+                </mxCell>
+                <mxCell id="t2" parent="1" style="text;html=1;align=left;fontSize=10;fontColor=#666666;" value="HTTPS（邀请 token 换 JWT）" vertex="1">
+                    <mxGeometry height="22" width="200" x="300" y="205" as="geometry"/>
+                </mxCell>
+                <mxCell id="t3" parent="1" style="text;html=1;align=center;fontSize=10;fontColor=#666666;" value="WebRTC 音视频（DTLS-SRTP）" vertex="1">
+                    <mxGeometry height="25" width="320" x="740" y="60" as="geometry"/>
+                </mxCell>
+                <mxCell id="t4" parent="1" style="text;html=1;align=left;fontSize=10;fontColor=#666666;" value="Job 派发&#xa;metadata: session / plan / lang" vertex="1">
+                    <mxGeometry height="45" width="165" x="1150" y="158" as="geometry"/>
+                </mxCell>
+                <mxCell id="t5" parent="1" style="text;html=1;align=left;fontSize=10;fontColor=#666666;" value="发布 TTS 音轨&#xa;订阅用户音视频" vertex="1">
+                    <mxGeometry height="45" width="130" x="1332" y="158" as="geometry"/>
+                </mxCell>
+                <mxCell id="t6" parent="1" style="text;html=1;align=center;fontSize=10;fontColor=#666666;" value="内网 REST：拉取 plan + CV 摘要&#xa;回写逐轮笔记 / 阶段事件" vertex="1">
+                    <mxGeometry height="45" width="256" x="826" y="250" as="geometry"/>
+                </mxCell>
+                <mxCell id="t7" parent="1" style="text;html=1;align=left;fontSize=10;fontColor=#666666;" value="流式 API" vertex="1">
+                    <mxGeometry height="25" width="100" x="1152" y="396" as="geometry"/>
+                </mxCell>
+                <mxCell id="t8" parent="1" style="text;html=1;align=center;fontSize=10;fontColor=#666666;" value="LLM 调用" vertex="1">
+                    <mxGeometry height="25" width="120" x="880" y="412" as="geometry"/>
+                </mxCell>
+                <mxCell id="t9" parent="1" style="text;html=1;align=center;fontSize=10;fontColor=#666666;" value="traces / metrics / logs" vertex="1">
+                    <mxGeometry height="25" width="240" x="900" y="800" as="geometry"/>
+                </mxCell>
+                <mxCell id="hrjoin" parent="1" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#dae8fc;strokeColor=#6c8ebf;fontSize=11;" value="HR 面试官（旁听 / 接管）&#xa;一键入会（预签 token，&lt;2s）&#xa;语音接管 · 下发指令给 Agent&#xa;候选人端提示「HR 已加入」" vertex="1">
+                    <mxGeometry height="70" width="300" x="700" y="150" as="geometry"/>
+                </mxCell>
+                <mxCell id="h1" edge="1" parent="1" source="hrjoin" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;strokeColor=#6c8ebf;strokeWidth=2;exitX=0.85;exitY=0;exitDx=0;exitDy=0;entryX=0;entryY=0.72;entryDx=0;entryDy=0;" target="sfu" value="">
+                    <mxGeometry relative="1" as="geometry">
+                        <Array as="points">
+                            <mxPoint x="955" y="120"/>
+                        </Array>
+                    </mxGeometry>
+                </mxCell>
+                <mxCell id="h2" edge="1" parent="1" source="hrjoin" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;dashed=1;strokeColor=#6c8ebf;exitX=1;exitY=0.5;exitDx=0;exitDy=0;entryX=0;entryY=0.43;entryDx=0;entryDy=0;" target="worker" value="">
+                    <mxGeometry relative="1" as="geometry">
+                        <Array as="points">
+                            <mxPoint x="1050" y="185"/>
+                            <mxPoint x="1050" y="295"/>
+                        </Array>
+                    </mxGeometry>
+                </mxCell>
+                <mxCell id="t10" parent="1" style="text;html=1;align=left;fontSize=10;fontColor=#666666;" value="控制指令（RPC）" vertex="1">
+                    <mxGeometry height="20" width="150" x="1004" y="204" as="geometry"/>
+                </mxCell>
+            </root>
+        </mxGraphModel>
+    </diagram>
+    <diagram id="agent-arch" name="Agent架构图">
+        <mxGraphModel dx="1500" dy="1000" grid="0" page="1" pageWidth="1500" pageHeight="1020">
+            <root>
+                <mxCell id="0"/>
+                <mxCell id="1" parent="0"/>
+                <mxCell id="job" value="Job 入口：读 metadata（session_id / plan_id / lang） → 内网 REST 拉取 Plan + CV 摘要 + STT 热词表 → AgentSession.start → 开场白" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#f5f5f5;strokeColor=#666666;fontSize=12;" vertex="1" parent="1">
+                    <mxGeometry x="40" y="30" width="1400" height="50" as="geometry"/>
+                </mxCell>
+                <mxCell id="pipe" value="关键路径 — AgentSession 管道（全流式，E2E 目标 P90 &lt; 1.5s）" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#fff2cc;strokeColor=#d6b656;verticalAlign=top;fontStyle=1;fontSize=12;" vertex="1" parent="1">
+                    <mxGeometry x="40" y="110" width="560" height="620" as="geometry"/>
+                </mxCell>
+                <mxCell id="audio" value="用户音频轨 → RoomIO" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ffffff;strokeColor=#d6b656;fontSize=11;" vertex="1" parent="pipe">
+                    <mxGeometry x="150" y="35" width="260" height="40" as="geometry"/>
+                </mxCell>
+                <mxCell id="vad" value="① Silero VAD（本地 ~1MB，常开，零 token）&#xa;speech_start → barge-in：取消在飞 LLM/TTS&#xa;按已播放位置截断对话历史" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ffffff;strokeColor=#d6b656;fontSize=11;" vertex="1" parent="pipe">
+                    <mxGeometry x="150" y="90" width="260" height="85" as="geometry"/>
+                </mxCell>
+                <mxCell id="stt" value="② STT 流式转写&#xa;qwen3-asr-flash-realtime + JD 热词表&#xa;仅 VAD 窗口内送音频" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ffffff;strokeColor=#d6b656;fontSize=11;" vertex="1" parent="pipe">
+                    <mxGeometry x="150" y="195" width="260" height="85" as="geometry"/>
+                </mxCell>
+                <mxCell id="turn" value="③ Turn Detector（LiveKit 多语模型，本地）&#xa;语义判断是否说完 · EOU 200~500ms&#xa;钩子：注入阶段/覆盖度 + 输入快筛" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ffffff;strokeColor=#d6b656;fontSize=11;" vertex="1" parent="pipe">
+                    <mxGeometry x="150" y="300" width="260" height="85" as="geometry"/>
+                </mxCell>
+                <mxCell id="llm" value="④ LLM 流式生成&#xa;qwen-plus（OpenAI 兼容端点）&#xa;system = 角色 + 计划 + rubric + 护栏&#xa;TTFT &lt; 800ms · 前缀缓存 · tools 白名单" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ffffff;strokeColor=#d6b656;fontSize=11;" vertex="1" parent="pipe">
+                    <mxGeometry x="150" y="405" width="260" height="90" as="geometry"/>
+                </mxCell>
+                <mxCell id="tts" value="⑤ TTS 流式合成&#xa;qwen3-tts-flash · 句级切块首包即播&#xa;TTFB &lt; 200ms · 场次语言音色（zh/en）&#xa;人工接管时静音" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ffffff;strokeColor=#d6b656;fontSize=11;" vertex="1" parent="pipe">
+                    <mxGeometry x="150" y="515" width="260" height="70" as="geometry"/>
+                </mxCell>
+                <mxCell id="out" value="发布音轨 → SFU → 求职者耳机" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ffe6cc;strokeColor=#d79b00;fontSize=12;" vertex="1" parent="1">
+                    <mxGeometry x="190" y="750" width="260" height="45" as="geometry"/>
+                </mxCell>
+                <mxCell id="p1" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;" edge="1" parent="pipe" source="audio" target="vad">
+                    <mxGeometry relative="1" as="geometry"/>
+                </mxCell>
+                <mxCell id="p2" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;" edge="1" parent="pipe" source="vad" target="stt">
+                    <mxGeometry relative="1" as="geometry"/>
+                </mxCell>
+                <mxCell id="p3" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;" edge="1" parent="pipe" source="stt" target="turn">
+                    <mxGeometry relative="1" as="geometry"/>
+                </mxCell>
+                <mxCell id="p4" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;" edge="1" parent="pipe" source="turn" target="llm">
+                    <mxGeometry relative="1" as="geometry"/>
+                </mxCell>
+                <mxCell id="p5" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;" edge="1" parent="pipe" source="llm" target="tts">
+                    <mxGeometry relative="1" as="geometry"/>
+                </mxCell>
+                <mxCell id="p6" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;strokeWidth=2;strokeColor=#d79b00;" edge="1" parent="1" source="tts" target="out">
+                    <mxGeometry relative="1" as="geometry"/>
+                </mxCell>
+                <mxCell id="wf" value="InterviewWorkflow — 多阶段状态机（Agent handoff，代码强制推进）" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#d5e8d4;strokeColor=#82b366;verticalAlign=top;fontStyle=1;fontSize=12;" vertex="1" parent="1">
+                    <mxGeometry x="760" y="110" width="660" height="200" as="geometry"/>
+                </mxCell>
+                <mxCell id="w1" value="Opening&#xa;破冰开场" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ffffff;strokeColor=#82b366;fontSize=10;" vertex="1" parent="wf">
+                    <mxGeometry x="20" y="45" width="180" height="45" as="geometry"/>
+                </mxCell>
+                <mxCell id="w2" value="Experience&#xa;经历深挖（CV 驱动）" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ffffff;strokeColor=#82b366;fontSize=10;" vertex="1" parent="wf">
+                    <mxGeometry x="235" y="45" width="180" height="45" as="geometry"/>
+                </mxCell>
+                <mxCell id="w3" value="Skills&#xa;岗位能力（JD 驱动）" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ffffff;strokeColor=#82b366;fontSize=10;" vertex="1" parent="wf">
+                    <mxGeometry x="450" y="45" width="180" height="45" as="geometry"/>
+                </mxCell>
+                <mxCell id="w4" value="Behavioral&#xa;行为面 STAR" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ffffff;strokeColor=#82b366;fontSize=10;" vertex="1" parent="wf">
+                    <mxGeometry x="20" y="105" width="180" height="45" as="geometry"/>
+                </mxCell>
+                <mxCell id="w5" value="QA&#xa;候选人提问" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ffffff;strokeColor=#82b366;fontSize=10;" vertex="1" parent="wf">
+                    <mxGeometry x="235" y="105" width="180" height="45" as="geometry"/>
+                </mxCell>
+                <mxCell id="w6" value="Closing&#xa;结束致谢" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ffffff;strokeColor=#82b366;fontSize=10;" vertex="1" parent="wf">
+                    <mxGeometry x="450" y="105" width="180" height="45" as="geometry"/>
+                </mxCell>
+                <mxCell id="wnote" value="推进 = advance_phase ∧（覆盖率达标 ∨ 阶段时长到）· on_enter 注入阶段指令 / on_exit 交接覆盖度与笔记" style="text;html=1;align=center;fontSize=10;fontColor=#666666;" vertex="1" parent="wf">
+                    <mxGeometry x="20" y="160" width="610" height="30" as="geometry"/>
+                </mxCell>
+                <mxCell id="we1" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;" edge="1" parent="wf" source="w1" target="w2">
+                    <mxGeometry relative="1" as="geometry"/>
+                </mxCell>
+                <mxCell id="we2" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;" edge="1" parent="wf" source="w2" target="w3">
+                    <mxGeometry relative="1" as="geometry"/>
+                </mxCell>
+                <mxCell id="we3" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;" edge="1" parent="wf" source="w3" target="w4">
+                    <mxGeometry relative="1" as="geometry"/>
+                </mxCell>
+                <mxCell id="we4" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;" edge="1" parent="wf" source="w4" target="w5">
+                    <mxGeometry relative="1" as="geometry"/>
+                </mxCell>
+                <mxCell id="we5" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;" edge="1" parent="wf" source="w5" target="w6">
+                    <mxGeometry relative="1" as="geometry"/>
+                </mxCell>
+                <mxCell id="tools" value="Tools 白名单（参数服务端校验）&#xa;advance_phase / record_note / get_plan_state / end_interview&#xa;✗ 无跨会话读取　✗ 无网络与代码执行　✗ 无修改评分" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#d5e8d4;strokeColor=#82b366;fontSize=11;align=center;" vertex="1" parent="1">
+                    <mxGeometry x="760" y="330" width="660" height="85" as="geometry"/>
+                </mxCell>
+                <mxCell id="assess" value="Assessment Observer（异步）&#xa;每轮 transcript → 队列 → qwen-max&#xa;按 rubric 打分 + 证据摘录&#xa;逐轮笔记回写后端 REST&#xa;供追问决策读取&#xa;【评分链路与对话链路隔离】" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#e1d5e7;strokeColor=#9673a6;fontSize=11;" vertex="1" parent="1">
+                    <mxGeometry x="760" y="440" width="320" height="150" as="geometry"/>
+                </mxCell>
+                <mxCell id="guard" value="Guardrail Observer（异步）&#xa;qwen-flash 审查每轮用户输入&#xa;检测注入 / 越狱 / 索分话术&#xa;违规 → 向主 Agent 上下文注入纠偏&#xa;（observer pattern，主对话无感）" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#e1d5e7;strokeColor=#9673a6;fontSize=11;" vertex="1" parent="1">
+                    <mxGeometry x="760" y="620" width="320" height="150" as="geometry"/>
+                </mxCell>
+                <mxCell id="vision" value="Vision Observer（二期，异步）&#xa;视频轨单帧缓冲 → OpenCV 变化过滤 → VLM 低频分析&#xa;在场 / 多人 / 视线离屏 → flag 落库&#xa;不进对话上下文（不产生延迟税）" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#e1d5e7;strokeColor=#9673a6;fontSize=11;dashed=1;" vertex="1" parent="1">
+                    <mxGeometry x="1120" y="440" width="300" height="190" as="geometry"/>
+                </mxCell>
+                <mxCell id="life" value="生命周期与遥测" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#f8cecc;strokeColor=#b85450;fontSize=12;fontStyle=1;verticalAlign=top;align=center;spacingTop=6;" vertex="1" parent="1">
+                    <mxGeometry x="40" y="900" width="1400" height="100" as="geometry"/>
+                </mxCell>
+                <mxCell id="lifebody1" value="结束（主动 / 超时 / 计划完成）→ 触发后端 Report Job（qwen-max 终局报告）" style="text;html=1;align=center;fontSize=11;fontColor=#333333;" vertex="1" parent="1">
+                    <mxGeometry x="60" y="934" width="1360" height="22" as="geometry"/>
+                </mxCell>
+                <mxCell id="lifebody2" value="metrics：EOU 延迟 · STT · LLM ttft · TTS ttfb · e2e_latency　|　OTel span：session → turn → stt / llm / tts / tool / guardrail" style="text;html=1;align=center;fontSize=11;fontColor=#333333;" vertex="1" parent="1">
+                    <mxGeometry x="60" y="956" width="1360" height="22" as="geometry"/>
+                </mxCell>
+                <mxCell id="lifebody3" value="每场 token 预算熔断 · 时长上限 · 空闲超时" style="text;html=1;align=center;fontSize=11;fontColor=#333333;" vertex="1" parent="1">
+                    <mxGeometry x="60" y="978" width="1360" height="22" as="geometry"/>
+                </mxCell>
+                <mxCell id="ta" value="阶段指令 /&#xa;覆盖度注入" style="text;html=1;align=center;fontSize=10;fontColor=#666666;" vertex="1" parent="1">
+                    <mxGeometry x="608" y="175" width="144" height="40" as="geometry"/>
+                </mxCell>
+                <mxCell id="tb" value="每轮&#xa;transcript" style="text;html=1;align=center;fontSize=10;fontColor=#666666;" vertex="1" parent="1">
+                    <mxGeometry x="608" y="412" width="144" height="40" as="geometry"/>
+                </mxCell>
+                <mxCell id="tc" value="每轮输入" style="text;html=1;align=center;fontSize=10;fontColor=#666666;" vertex="1" parent="1">
+                    <mxGeometry x="620" y="708" width="100" height="20" as="geometry"/>
+                </mxCell>
+                <mxCell id="ae3" value="" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;exitX=0;exitY=0.5;exitDx=0;exitDy=0;entryX=1;entryY=0.16;entryDx=0;entryDy=0;strokeColor=#82b366;dashed=1;" edge="1" parent="1" source="wf" target="pipe">
+                    <mxGeometry relative="1" as="geometry"/>
+                </mxCell>
+                <mxCell id="ae1" value="" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;exitX=1;exitY=0.58;exitDx=0;exitDy=0;entryX=0;entryY=0.2;entryDx=0;entryDy=0;strokeColor=#9673a6;dashed=1;" edge="1" parent="1" source="pipe" target="assess">
+                    <mxGeometry relative="1" as="geometry"/>
+                </mxCell>
+                <mxCell id="ae2" value="" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;exitX=1;exitY=0.945;exitDx=0;exitDy=0;entryX=0;entryY=0.53;entryDx=0;entryDy=0;strokeColor=#9673a6;dashed=1;" edge="1" parent="1" source="pipe" target="guard">
+                    <mxGeometry relative="1" as="geometry"/>
+                </mxCell>
+                <mxCell id="ae4" value="" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;exitX=0;exitY=0.13;exitDx=0;exitDy=0;entryX=1;entryY=0.5;entryDx=0;entryDy=0;strokeColor=#9673a6;strokeWidth=2;dashed=1;endArrow=block;endFill=1;startArrow=none;" edge="1" parent="1" source="guard" target="llm">
+                    <mxGeometry relative="1" as="geometry">
+                        <Array as="points">
+                            <mxPoint x="560" y="640"/>
+                        </Array>
+                    </mxGeometry>
+                </mxCell>
+                <mxCell id="td" value="注入纠偏&#xa;update_chat_ctx" style="text;html=1;align=center;fontSize=10;fontColor=#9673a6;" vertex="1" parent="1">
+                    <mxGeometry x="612" y="556" width="144" height="44" as="geometry"/>
+                </mxCell>
+                <mxCell id="hitl" value="HR 面试官介入（HITL）&#xa;旁听：订阅音视频 + 字幕&#xa;接管：发布麦克风 → agent 转 scribe（TTS 静音）&#xa;指令：advance / goto_topic / rephrase /&#xa;ask_followup / pause / take_over / hand_back / end" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#dae8fc;strokeColor=#6c8ebf;fontSize=11;align=center;" vertex="1" parent="1">
+                    <mxGeometry x="960" y="775" width="340" height="105" as="geometry"/>
+                </mxCell>
+                <mxCell id="he1" value="" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;dashed=1;strokeColor=#6c8ebf;strokeWidth=2;endArrow=block;startArrow=none;exitX=0.41;exitY=0;exitDx=0;exitDy=0;entryX=0.41;entryY=1;entryDx=0;entryDy=0;" edge="1" parent="1" source="hitl" target="tools">
+                    <mxGeometry relative="1" as="geometry"/>
+                </mxCell>
+                <mxCell id="te1" value="指令路由&#xa;模式切换" style="text;html=1;align=center;fontSize=10;fontColor=#6c8ebf;" vertex="1" parent="1">
+                    <mxGeometry x="1104" y="700" width="150" height="45" as="geometry"/>
+                </mxCell>
+            </root>
+        </mxGraphModel>
+    </diagram>
+</mxfile>
