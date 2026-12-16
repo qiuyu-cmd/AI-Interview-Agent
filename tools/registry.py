@@ -11,6 +11,8 @@ from security.resources import (
     SideEffect,
 )
 
+from backend.schemas import Evaluation
+
 BANK = {
     "Python": [
         "生成器适合什么场景？",
@@ -84,7 +86,12 @@ def save_interview_plan(state, payload):
 
 
 def save_answer(state, payload):
-    state["answers"].append(payload)
+    from security.provenance import stamp
+
+    # 答案文本源自外部用户输入：盖 external 标记，下游读取时可感知
+    # "这段内容不可全信"（ASI06 记忆投毒的溯源防御）。
+    # 评估/报告/计划均为内部 agent 产出，无标记即默认内部可信。
+    state["answers"].append(stamp(payload, trusted=False))
 
 
 def save_evaluation(state, payload):
@@ -122,6 +129,8 @@ class ToolSpec:
     origin: Origin  # who may trigger it
     handler: object  # callable(state, payload) -> result
     description: str = ""  # shown to the model when origin allows model calls
+    contract: tuple | None = None  # payload keys allowed to reach state (writes)
+    compensate: object = None  # callable(before_state) for irreversible effects
 
 
 REGISTRY = {
@@ -187,6 +196,7 @@ REGISTRY = {
         side_effect=SideEffect.INTERNAL,
         origin=Origin.INTERNAL,
         handler=save_interview_plan,
+        contract=("topics",),
     ),
     "save_answer": ToolSpec(
         scope="answer.write",
@@ -194,6 +204,7 @@ REGISTRY = {
         side_effect=SideEffect.INTERNAL,
         origin=Origin.INTERNAL,
         handler=save_answer,
+        contract=("index", "followup", "question", "answer"),
     ),
     "save_evaluation": ToolSpec(
         scope="evaluation.write",
@@ -201,6 +212,7 @@ REGISTRY = {
         side_effect=SideEffect.INTERNAL,
         origin=Origin.INTERNAL,
         handler=save_evaluation,
+        contract=tuple(Evaluation.model_fields),
     ),
     "generate_report": ToolSpec(
         scope="report.write",
@@ -208,6 +220,7 @@ REGISTRY = {
         side_effect=SideEffect.INTERNAL,
         origin=Origin.INTERNAL,
         handler=generate_report,
+        contract=("summary", "strengths", "improvements", "score", "dimensions"),
     ),
     "export_report": ToolSpec(
         scope="report.export",
@@ -236,6 +249,11 @@ def validate_registry():
         # Writes mutate the internal system and must not be model-triggerable.
         if spec.side_effect in (SideEffect.INTERNAL, SideEffect.EXTERNAL, SideEffect.HOST):
             assert spec.origin is not Origin.NONE, f"{name}: write exposed to model"
+            # Every write must declare the payload keys it is allowed to store.
+            assert spec.contract, f"{name}: write without field contract"
+        # Irreversible effects must register a compensation action.
+        if spec.side_effect in (SideEffect.EXTERNAL, SideEffect.HOST):
+            assert callable(spec.compensate), f"{name}: irreversible without compensation"
         # Scope naming must agree with the declared side effect.
         verb = spec.scope.rsplit(".", 1)[-1]
         if verb in ("write", "export"):

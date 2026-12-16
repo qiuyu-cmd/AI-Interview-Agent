@@ -17,6 +17,7 @@ from sqlalchemy import func
 from database import store
 from tools.registry import REGISTRY, TOOLS
 
+from . import scope_token
 from .fields import valid_fields
 
 # 策略版本，必须与 interview.rego 顶部的 version 一致；不一致时拒绝采信 PDP 响应。
@@ -379,6 +380,22 @@ def authorize(state, actor, name, source):
             outcome["allowed_fields"] = []
     else:
         outcome.pop("allowed_fields", None)
+    # 授权通过时签发 scope token：工具执行前会验签自核（Confused Deputy
+    # 防御的第二层）。密钥缺失时不签发，让工具侧 fail-closed 拒绝。
+    if outcome["decision"] == "allow":
+        try:
+            outcome["scope_token"] = scope_token.issue(
+                dict(
+                    session=who["user"],
+                    actor=actor,
+                    tool=name,
+                    scope=scope,
+                    allowed_fields=outcome.get("allowed_fields"),
+                    version=expected_version,
+                )
+            )
+        except RuntimeError:
+            outcome.pop("scope_token", None)
     latest.set(outcome)
     if outcome["decision"] != "allow":
         raise PermissionError(outcome["reason"])
