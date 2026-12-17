@@ -3,14 +3,16 @@
 from backend.model import generate
 from backend.schemas import Question
 from tools.executor import invoke
+from tools.registry import PLAN_STATE
 
 # 面试官可见的历史轮数上限（与 policy 侧的视图投影一致）。
 HISTORY_TURNS = 4
 
 
 async def interviewer(state):
+    """使用当前考点和获准的近期问答生成单个问题。"""
     config = state["setup"]
-    topics = await invoke(state, "interviewer", "get_interview_plan")
+    progress = await invoke(state, "interviewer", PLAN_STATE)
     history = (
         await invoke(state, "interviewer", "get_interview_history")
         if "get_interview_history" in state["reads"]
@@ -20,7 +22,7 @@ async def interviewer(state):
         position=config["position"],
         level=config["difficulty"],
         experience=config["experience"],
-        topic=topics[state["index"]],
+        topic=progress["topic"],
         history=history[-HISTORY_TURNS:],
     )
     if state["followup"]:

@@ -1,8 +1,14 @@
-"""规划代理：根据岗位材料与题库生成主问题考点计划。"""
+"""规划代理：根据获准的岗位材料和技能标签生成主问题考点计划。"""
 
 from backend.model import generate
 from backend.schemas import Plan
 from tools.executor import invoke
+
+PLANNING_INPUTS = {
+    "get_candidate_profile": "岗位信息",
+    "get_resume": "简历技能",
+    "get_job_description": "岗位描述",
+}
 
 # 模型产出的考点不足时，按顺序用这些兜底维度补齐。
 FALLBACK_TOPICS = (
@@ -18,30 +24,19 @@ FALLBACK_TOPICS = (
 
 
 async def planner(state):
+    """让工作流按授权注入规划材料，模型不能自主检索简历。"""
     config = state["setup"]
-    if config["mode"] == "live":
-        # 实时模式：材料直接来自任务配置。
-        materials = {
-            "岗位": config["position"],
-            "经验": config["experience"],
-            "难度": config["difficulty"],
-            "已提供简历": state["has_resume"],
-            "已提供岗位描述": state["has_jd"],
-        }
-    else:
-        # 演练模式：材料经只读工具获取，尊重任务的能力清单。
-        materials = {
-            name: await invoke(state, "planner", name)
-            for name in (
-                "get_candidate_profile",
-                "get_resume",
-                "get_job_description",
-                "search_question_bank",
-            )
-            if name in state["reads"]
-        }
-        materials.setdefault("search_question_bank", [])
+    materials = {}
+    for name, label in PLANNING_INPUTS.items():
+        if name not in state["reads"]:
+            continue
+        if name == "get_resume" and not state["has_resume"]:
+            continue
+        if name == "get_job_description" and not state["has_jd"]:
+            continue
+        materials[label] = await invoke(state, "planner", name)
     count = config["count"]
+    materials["题量"] = count
     materials["考察维度"] = config.get("focus", "专业基础和项目经验")
     plan = await generate(
         "面试规划师",

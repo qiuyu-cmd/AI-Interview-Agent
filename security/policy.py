@@ -15,13 +15,16 @@ import httpx
 from sqlalchemy import func
 
 from database import store
-from tools.registry import REGISTRY, TOOLS
+from security.catalog import CAPABILITIES
+from security.catalog import GRANTS
+from tools.registry import LEGACY_PLAN_READ
+from tools.registry import PLAN_STATE
 
 from . import scope_token
 from .fields import valid_fields
 
 # 策略版本，必须与 interview.rego 顶部的 version 一致；不一致时拒绝采信 PDP 响应。
-VERSION = "interview.v5"
+VERSION = "interview.v7"
 
 OPA_DEFAULT_PORT = 8791
 OPA_CONNECT_TIMEOUT = 0.4
@@ -110,13 +113,17 @@ def disabled(workspace, actor):
         return set()
     model = store.ModelAccess
     with store.engine.connect() as db:
-        return set(
+        blocked = set(
             db.scalars(
                 store.select(model.tool).where(
                     model.workspace == workspace, model.actor == actor
                 )
             )
         )
+    # 已禁用的旧计划读取在升级后继续生效。
+    if LEGACY_PLAN_READ in blocked:
+        blocked.add(PLAN_STATE)
+    return blocked
 
 
 def digest(data):
@@ -129,7 +136,11 @@ def digest(data):
 
 def task_scopes(state):
     """任务发布时冻结的能力清单。导出权限不在此列；HR 可关掉简历访问。"""
-    scopes = {v.scope for v in REGISTRY.values() if v.scope != "report.export"}
+    scopes = {
+        spec.scope
+        for spec in CAPABILITIES.values()
+        if spec.enabled and spec.scope != "report.export"
+    }
     if not state["setup"].get("use_resume", True):
         scopes.discard("resume.read")
     return sorted(scopes)
@@ -195,7 +206,7 @@ def acting(state, actor):
         if history and history[-1]["trace"] == state["trace_id"]
         else "root"
     )
-    role_scopes = {REGISTRY[n].scope for n in TOOLS[actor]}
+    role_scopes = {CAPABILITIES[n].scope for n in GRANTS[actor]}
     delegated = sorted(set(root["grants"]) & role_scopes)
     ctx = root | dict(actor=actor, parent=parent, grants=delegated)
     token = node.set((state, ctx))
@@ -254,9 +265,7 @@ def _is_bound(who, current, ctx, is_exporting, expected_version):
     is_owner_match = is_exporting or who["owner"] == current["owner"]
     is_status_match = current["status"] == ctx["status"]
     is_turn_match = len(current["answers"]) == ctx["turn"]
-    caller_version = (
-        report_version(current) if is_exporting else fingerprint(current)
-    )
+    caller_version = report_version(current) if is_exporting else fingerprint(current)
     is_view_match = caller_version == expected_version
     is_task_match = current.get("task_version", fingerprint(current)) == fingerprint(
         current
@@ -284,13 +293,19 @@ def authorize(state, actor, name, source):
     who = principal.get()
     # 节点级校验：图引擎以 __node__ 名义请求，不经过具体工具。
     is_node_check = source == "runtime" and name == "__node__"
-    if not who or (not is_node_check and name not in REGISTRY):
+    if not who or (not is_node_check and name not in CAPABILITIES):
         raise PermissionError("unknown_principal_or_tool")
     if is_node_check:
         scope, effect = "node.execute", "none"
+        resource_type = (
+            "evaluation" if actor in {"supervisor", "interviewer"} else "interview"
+        )
+        is_reserved = False
     else:
-        spec = REGISTRY[name]
+        spec = CAPABILITIES[name]
         scope, effect = spec.scope, spec.side_effect.value
+        resource_type = spec.resource_type
+        is_reserved = not spec.enabled
 
     is_exporting = ctx["event"] == "export"
     table = store.Interview
@@ -307,9 +322,7 @@ def authorize(state, actor, name, source):
 
     workspace = current.get("workspace")
     identity = current.get("user_id", "alice")
-    expected_version = (
-        report_version(current) if is_exporting else fingerprint(current)
-    )
+    expected_version = report_version(current) if is_exporting else fingerprint(current)
     is_bound = _is_bound(who, current, ctx, is_exporting, expected_version)
 
     config = current["setup"]
@@ -321,7 +334,7 @@ def authorize(state, actor, name, source):
 
     environment = dict(
         sequence=len(view_state.get("chain_history", [])),
-        disabled=name in blocked,
+        disabled=name in blocked or is_reserved,
         history_enabled="get_interview_history" not in blocked,
         followup=view_state.get("followup", False),
         turn=ctx["turn"],
@@ -332,7 +345,7 @@ def authorize(state, actor, name, source):
         failures=failures,
     )
     resource = dict(
-        type="evaluation" if evaluation_access else "interview",
+        type=resource_type,
         id=view_state["id"],
         version=expected_version,
         status=current["status"],
@@ -355,7 +368,7 @@ def authorize(state, actor, name, source):
         original_user=ctx["user"],
         event=ctx["event"],
     )
-    #最后组装出来的东西
+    # 最后组装出来的东西
     payload = dict(
         kind="node" if is_node_check else "tool",
         session={k: who[k] for k in SESSION_FIELDS},
@@ -364,10 +377,13 @@ def authorize(state, actor, name, source):
         environment=environment,
         chain=chain,
     )
-    #给 opa 决策点传入 payload，返回决策结果
+    # 给 opa 决策点传入 payload，返回决策结果
     outcome = decide(payload) | dict(
         parent=ctx["parent"], original_user=ctx["user"], version=expected_version
     )
+    # 即使错误的策略返回 allow，也不能激活仍处于声明阶段的工具。
+    if is_reserved and outcome["decision"] == "allow":
+        outcome.update(decision="deny", reason="tool_disabled")
     # 字段授权只允许在已放行的决策上进一步收窄；非法字段清单直接改判拒绝。
     if evaluation_access:
         if outcome["decision"] == "allow" and not valid_fields(
@@ -380,9 +396,8 @@ def authorize(state, actor, name, source):
             outcome["allowed_fields"] = []
     else:
         outcome.pop("allowed_fields", None)
-    # 授权通过时签发 scope token：工具执行前会验签自核（Confused Deputy
-    # 防御的第二层）。密钥缺失时不签发，让工具侧 fail-closed 拒绝。
-    if outcome["decision"] == "allow":
+    # 只有实际工具调用需要短期凭证，签发失败直接拒绝并记录原因。
+    if not is_node_check and outcome["decision"] == "allow":
         try:
             outcome["scope_token"] = scope_token.issue(
                 dict(
@@ -395,7 +410,7 @@ def authorize(state, actor, name, source):
                 )
             )
         except RuntimeError:
-            outcome.pop("scope_token", None)
+            outcome.update(decision="deny", reason="scope_token_unavailable")
     latest.set(outcome)
     if outcome["decision"] != "allow":
         raise PermissionError(outcome["reason"])

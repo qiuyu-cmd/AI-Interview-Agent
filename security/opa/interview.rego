@@ -1,6 +1,6 @@
 package interview
 
-version := "interview.v5"
+version := "interview.v7"
 
 # Candidate initiates the task. Its internal agent grants are not user API rights.
 rights := {
@@ -8,13 +8,33 @@ rights := {
 	"hr": {"hiring.manage", "report.export", "policy.manage", "audit.read"},
 }
 
-agents := {
-	"planner": {"get_candidate_profile", "get_resume", "get_job_description", "search_question_bank", "save_interview_plan"},
-	"interviewer": {"get_interview_plan", "get_interview_history", "search_question_bank"},
+# 模型工具白名单与业务操作分开，不能用工作流权限替模型发起调用。
+model_tools := {"interviewer": {"get_plan_state"}}
+
+workflow := {
+	"planner": {"get_candidate_profile", "get_resume", "get_job_description", "save_interview_plan"},
+	"interviewer": {"get_plan_state", "get_interview_history"},
 	"evaluator": {"get_interview_history", "save_evaluation"},
-	"supervisor": {"get_interview_plan", "get_interview_history"},
+	"supervisor": {"get_plan_state", "get_interview_history"},
 	"reporter": {"get_interview_history", "get_evaluations", "generate_report"},
 	"session_service": {"save_answer", "export_report"},
+	"guardrail_observer": set(),
+	"vision_observer": set(),
+}
+
+reserved_tools := {"record_note", "advance_phase", "end_interview"}
+
+permitted_operation if {
+	t.source == "workflow"
+	t.name in workflow[t.actor]
+}
+
+permitted_operation if {
+	t.source == "model"
+	t.name in model_tools[t.actor]
+	t.scope == "plan.read"
+	t.effect == "none"
+	r.type == "interview_plan"
 }
 
 # Only the trusted graph can advance to a new executing principal.
@@ -77,7 +97,7 @@ valid_task if {
 	valid_context
 	input.kind == "tool"
 	t.source in {"model", "workflow"}
-	t.name in agents[t.actor]
+	permitted_operation
 	t.effect in {"none", "local", "internal"}
 	(t.name == "export_report") == (c.event == "export")
 	t.scope in r.grants
@@ -122,14 +142,20 @@ else := "allowed" if input.kind == "api"
 
 else := "invalid_request" if not input.kind in {"node", "tool"}
 
-else := "tool_not_available" if {
+else := "tool_disabled" if {
 	input.kind == "tool"
-	not t.name in agents[t.actor]
+	t.name in reserved_tools
 }
 
 else := "model_write_forbidden" if {
+	input.kind == "tool"
 	t.source == "model"
 	t.effect != "none"
+}
+
+else := "tool_not_available" if {
+	input.kind == "tool"
+	not permitted_operation
 }
 
 else := "task_or_chain_denied" if not valid_task
@@ -188,6 +214,6 @@ allowed_fields := ["accuracy", "clarity", "depth", "evidence", "suggestion"] if 
 	t.scope == "evaluation.read"
 }
 
-default decision := {"decision": "deny", "reason": "invalid_request", "policy_version": "interview.v5"}
+default decision := {"decision": "deny", "reason": "invalid_request", "policy_version": "interview.v7"}
 
 decision := {"decision": verdict, "reason": reason, "policy_version": version, "allowed_fields": allowed_fields}

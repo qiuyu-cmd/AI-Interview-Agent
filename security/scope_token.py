@@ -16,15 +16,20 @@ import base64
 import hashlib
 import hmac
 import json
-import os
+import secrets
 import time
+
+from backend.settings import get
+
+# 本地 PEP 和执行器同进程，重启即轮换。不会写入环境、磁盘或审计。
+_PROCESS_SECRET = secrets.token_hex(32)
 
 TOKEN_TTL_MS = 60_000  # 60 秒有效期：泄露的 token 也用不久
 
 
 def _secret() -> bytes:
-    """签名密钥：只有 PEP 进程持有；未配置时拒绝签发（fail-closed）。"""
-    secret = os.getenv("SCOPE_TOKEN_SECRET")
+    """优先使用部署提供的密钥，本地单进程使用独立的随机密钥。"""
+    secret = get("SCOPE_TOKEN_SECRET", _PROCESS_SECRET).strip()
     if not secret:
         raise RuntimeError("SCOPE_TOKEN_SECRET not configured")
     return secret.encode()
@@ -67,7 +72,7 @@ def verify(token: str) -> dict | None:
         ):
             return None  # 签名不符：伪造或篡改
         claim = json.loads(base64.urlsafe_b64decode(body))
-        if claim["expires_at"] < int(time.time() * 1000):
+        if claim["expires_at"] <= int(time.time() * 1000):
             return None  # 过期
         return claim
     except (ValueError, KeyError, TypeError, json.JSONDecodeError):

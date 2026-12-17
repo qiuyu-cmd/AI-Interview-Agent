@@ -5,20 +5,39 @@
 
 import uuid
 
-from fastapi import Depends, FastAPI, HTTPException, Request, Response
+from fastapi import Depends
+from fastapi import FastAPI
+from fastapi import HTTPException
+from fastapi import Request
+from fastapi import Response
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, ConfigDict, StrictBool
+from pydantic import BaseModel
+from pydantic import ConfigDict
+from pydantic import StrictBool
 
+from backend import auth
+from backend import recruiting
+from backend import rooms
+from backend import service
+from backend.operations import OPERATIONS
+from backend.schemas import Setup
+from backend.schemas import Submit
+from backend.settings import KEY
+from backend.settings import MODEL
+from backend.settings import ROOT
+from backend.settings import config
 from database import store
 from security import policy
 from security.policy import disabled
+from security.catalog import CAPABILITIES
+from security.catalog import GRANTS
+from security.resources import SideEffect
 from tools.executor import invoke
-from tools.registry import REGISTRY, TOOLS
-
-from . import auth, recruiting, rooms, service
-from .schemas import Setup, Submit
-from .settings import KEY, MODEL, ROOT, config
+from tools.registry import LEGACY_PLAN_READ
+from tools.registry import PLAN_STATE
+from tools.registry import REGISTRY
+from tools.registry import TOOLS
 
 # 允许发起 POST 的前端来源；其余一律 403（简单 CSRF 防线）。
 ALLOWED_ORIGINS = (
@@ -36,6 +55,7 @@ ROLE_PERMISSIONS = {
 
 # 不需要 PDP 决策的公开路径。
 PUBLIC_PATHS = ("/api/session",)
+ACCESS_FIELDS = ("scope", "resource_type", "enabled")
 
 app = FastAPI(title="回声面试")
 app.include_router(recruiting.router)
@@ -59,7 +79,10 @@ def _permission_for(path, method, role):
 @app.middleware("http")
 async def browser(request: Request, call_next):
     """来源校验 → 身份识别 → 权限决策 → 注入 principal 上下文。"""
-    if request.method == "POST" and request.headers.get("origin") not in ALLOWED_ORIGINS:
+    if (
+        request.method == "POST"
+        and request.headers.get("origin") not in ALLOWED_ORIGINS
+    ):
         return Response(status_code=403)
     try:
         auth.identify(request)
@@ -112,46 +135,59 @@ async def browser(request: Request, call_next):
 
 @app.get("/api/session")
 def profile(request: Request):
+    """查询当前模拟身份及可切换账号。"""
     return auth.profile(request)
 
 
 @app.post("/api/session")
 def switch(body: auth.Login, request: Request):
+    """切换模拟身份并返回会话资料。"""
     auth.select_user(request, body.user_id)
     return auth.profile(request)
 
 
+def _access_entries(entries: dict, blocked: dict) -> dict:
+    """展示权限归属，不能将后端操作混入模型工具目录。"""
+    result = {}
+    for name, spec in entries.items():
+        entry = {field: getattr(spec, field) for field in ACCESS_FIELDS}
+        entry.update(
+            resource=spec.resource_type,  # 兼容旧版状态接口。
+            resource_scope=spec.resource.pattern,
+            side_effect=spec.side_effect.value,
+            blocked=sorted(actor for actor, names in blocked.items() if name in names),
+            agents=sorted(actor for actor, names in GRANTS.items() if name in names),
+        )
+        entry["model_agents"] = sorted(
+            actor for actor, names in TOOLS.items() if name in names
+        )
+        result[name] = entry
+    return result
+
+
 @app.get("/api/status")
 def health(request: Request):
-    """系统状态。仅 HR 可见工具注册表与被禁用清单。"""
+    """仅 HR 可以查看模型工具和独立的内部操作权限。"""
     is_hr = request.state.role == "hr"
-    blocked = (
-        {actor: disabled(auth.workspace_for(request.state.space), actor) for actor in TOOLS}
-        if is_hr
-        else {}
-    )
-    return dict(
+    blocked = {}
+    if is_hr:
+        workspace = auth.workspace_for(request.state.space)
+        blocked = {actor: disabled(workspace, actor) for actor in GRANTS}
+    status = dict(
         ready=True,
         pdp=policy.ready(),
         model=MODEL,
         configured=bool(KEY),
         default_mode=config.get("INTERVIEW_MODE", "live") if KEY else "local",
-        tools={
-            name: dict(
-                scope=spec.scope,
-                blocked=[a for a in blocked if name in blocked[a]],
-                side_effect=spec.side_effect.value,
-                resource=spec.resource.kind.value,
-                resource_scope=spec.resource.pattern,
-                agents=sorted(a for a, t in TOOLS.items() if name in t),
-            )
-            for name, spec in REGISTRY.items()
-            if is_hr
-        },
     )
+    status["tools"] = _access_entries(REGISTRY, blocked) if is_hr else {}
+    status["operations"] = _access_entries(OPERATIONS, blocked) if is_hr else {}
+    return status
 
 
 class Access(BaseModel):
+    """HR 对工作区内一项只读权限的调整。"""
+
     model_config = ConfigDict(extra="forbid")
     actor: str
     tool: str
@@ -160,10 +196,13 @@ class Access(BaseModel):
 
 @app.post("/api/hr/access", dependencies=[Depends(recruiting.hr)])
 def access(body: Access, request: Request):
-    """HR 开关某个代理的只读工具。写工具不在可调整范围内。"""
-    is_readonly_tool = REGISTRY[body.tool].origin.value == "none"
-    if body.tool not in TOOLS.get(body.actor, set()) or not is_readonly_tool:
-        raise HTTPException(400, "仅可调整已有的模型只读工具权限")
+    """HR 只能调整已分配的只读工具和内部读取权限。"""
+    spec = CAPABILITIES.get(body.tool)
+    is_readonly_tool = (
+        spec is not None and spec.enabled and spec.side_effect is SideEffect.NONE
+    )
+    if body.tool not in GRANTS.get(body.actor, set()) or not is_readonly_tool:
+        raise HTTPException(400, "仅可调整已启用且分配给该角色的只读权限")
     attrs = dict(
         workspace=auth.workspace_for(request.state.space),
         actor=body.actor,
@@ -172,6 +211,10 @@ def access(body: Access, request: Request):
     with store.engine.begin() as db:
         if body.enabled:
             db.execute(store.delete(store.ModelAccess).filter_by(**attrs))
+            if body.tool == PLAN_STATE:
+                # 只在 HR 明确开启时解除同一身份、同一工作区的旧禁用记录。
+                attrs["tool"] = LEGACY_PLAN_READ
+                db.execute(store.delete(store.ModelAccess).filter_by(**attrs))
         else:
             db.execute(
                 store.insert(store.ModelAccess).values(**attrs).on_conflict_do_nothing()
@@ -265,11 +308,13 @@ def history(request: Request):
 
 @app.post("/api/interviews", dependencies=[Depends(recruiting.hr)])
 def create(body: Setup, request: Request):
+    """由 HR 创建带有固定任务权限的面试。"""
     return recruiting.publish(body, request)
 
 
 @app.post("/api/interviews/{sid}/start")
 async def start(sid: str, request: Request):
+    """按会话身份启动候选人面试。"""
     get(sid, request)
     if (await request.body()).strip() not in (b"", b"{}"):
         raise HTTPException(422, "开始时不能修改面试设置")
@@ -293,13 +338,12 @@ HR_INTERVIEW_FIELDS = (
 
 @app.get("/api/interviews/{sid}")
 def fetch(sid: str, request: Request):
+    """按角色投影面试详情。"""
     if request.state.role == "hr":
         state = scoped(sid, request)
         result = {k: state[k] for k in HR_INTERVIEW_FIELDS if k in state}
         # setup 里剔除简历原文，HR 只见元信息。
-        result["setup"] = {
-            k: v for k, v in state["setup"].items() if k != "resume"
-        }
+        result["setup"] = {k: v for k, v in state["setup"].items() if k != "resume"}
         if state["status"] == "done":
             result.update(report=state["report"], answers=state["answers"])
         return result
@@ -314,8 +358,8 @@ def traces(sid: str, request: Request):
         row
         | {
             "scope": (
-                REGISTRY[row["operation"]].scope
-                if row["kind"] == "tool" and row["operation"] in REGISTRY
+                CAPABILITIES[row["operation"]].scope
+                if row["operation"] in CAPABILITIES
                 else None
             ),
             "session_id": sid,
@@ -334,11 +378,13 @@ async def advance(sid, request, answer=None):
 
 @app.post("/api/interviews/{sid}/answer")
 async def answer(sid: str, body: Submit, request: Request):
+    """提交本轮回答。"""
     return await advance(sid, request, body)
 
 
 @app.post("/api/interviews/{sid}/end")
 async def end(sid: str, request: Request):
+    """结束当前候选人的面试。"""
     return await advance(sid, request)
 
 
@@ -350,9 +396,7 @@ async def download(sid: str, request: Request):
         raise HTTPException(409, "面试尚未结束")
     if state.get("workspace") != policy.principal.get()["workspace"]:
         raise HTTPException(403, "任务没有有效的工作区绑定")
-    export_state = state | dict(
-        initiator=request.state.user, trace_id=uuid.uuid4().hex
-    )
+    export_state = state | dict(initiator=request.state.user, trace_id=uuid.uuid4().hex)
     try:
         with policy.execution(export_state, "export"), policy.acting(
             export_state, "session_service"
@@ -383,6 +427,4 @@ async def join(sid: str, request: Request):
 
 
 if (ROOT / "frontend/dist").exists():
-    app.mount(
-        "/", StaticFiles(directory=ROOT / "frontend/dist", html=True), name="ui"
-    )
+    app.mount("/", StaticFiles(directory=ROOT / "frontend/dist", html=True), name="ui")

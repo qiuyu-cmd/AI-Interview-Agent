@@ -55,8 +55,10 @@ try {
   await page.locator(".toprow button").click();
   await btn("工具权限");
   await page.getByText("工具注册表").waitFor();
-  await page.locator(".permissions:last-child .capability").nth(11).waitFor();
-  assert.equal(await page.locator(".permissions:last-child .capability").count(), 12);
+  const tools = page.locator('[data-access="tools"] .capability');
+  await tools.nth(3).waitFor();
+  assert.equal(await tools.count(), 4);
+  assert.equal(await page.locator('[data-access="operations"] .capability').count(), 10);
   await snap("hr-tools");
   console.log("Mock JWT account switching OK");
 } catch (e) {

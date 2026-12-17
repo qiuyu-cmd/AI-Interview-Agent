@@ -757,7 +757,9 @@ function App() {
                       ? "Agent"
                       : c.kind === "approval"
                         ? "历史审批"
-                        : "工具"}
+                        : c.kind === "operation"
+                          ? "业务"
+                          : "工具"}
                   </span>
                   <div>
                     <strong>

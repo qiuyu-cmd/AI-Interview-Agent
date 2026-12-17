@@ -23,20 +23,22 @@ import copy
 import json
 import time
 import uuid
-from contextvars import ContextVar
 
 from langchain_core.tools import StructuredTool
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel
+from pydantic import ConfigDict
 
 from database.store import log
 from security import policy
-from security.resources import Origin, SideEffect
+from security import scope_token
+from security.catalog import CAPABILITIES
+from security.catalog import WORKFLOW
+from security.resources import Origin
+from security.resources import SideEffect
+from tools.registry import REGISTRY
+from tools.registry import TOOLS
 
-from .registry import REGISTRY, TOOLS
-
-# 单次执行的上下文 (state, actor, source, payload, outcome)，由 dispatch 注入。
-_execution = ContextVar("tool_execution")
-
+ASSIGNMENTS_BY_SOURCE = {"model": TOOLS, "workflow": WORKFLOW}
 MAX_TOOL_NAME_LOGGED = 100  # 审计日志中工具名的截断长度
 MAX_PATH_SEGMENTS = 4  # 脏路径追踪的最大深度；更深的变化按父路径整体记
 
@@ -100,9 +102,7 @@ def _dirty_paths(before, after, prefix=(), depth=0):
         if key not in before or key not in after:
             changed.add(prefix + (key,))
         else:
-            changed |= _dirty_paths(
-                before[key], after[key], prefix + (key,), depth + 1
-            )
+            changed |= _dirty_paths(before[key], after[key], prefix + (key,), depth + 1)
     return changed
 
 
@@ -135,7 +135,7 @@ def verify(before, after, name, payload):
     兄弟键被改写）都说明 handler 动了声明范围之外的东西。只读工具
     零容忍：整个 state 任何改动都违规。
     """
-    spec = REGISTRY[name]
+    spec = CAPABILITIES[name]
     segments = _segments(spec.resource.pattern)
     violations = set()
     # 1. 字段契约：声明了契约的工具，payload 不允许携带契约外的键。
@@ -195,16 +195,16 @@ def _self_check(outcome, name, actor, payload):
     密码学凭证独立确认"这次调用确实被签给了我和这个 scope/字段"。
     验签失败、token 挪用（tool/actor 不符）、字段越权都直接拒绝。
     """
-    from security import scope_token
-
     token = outcome.get("scope_token")
     claim = scope_token.verify(token) if token else None
     if claim is None:
         raise PermissionError("scope_token_invalid")
-    if claim["tool"] != name:
+    if claim.get("tool") != name:
         raise PermissionError("scope_token_tool_mismatch")
-    if claim["actor"] != actor:
+    if claim.get("actor") != actor:
         raise PermissionError("scope_token_actor_mismatch")
+    if claim.get("scope") != CAPABILITIES[name].scope:
+        raise PermissionError("scope_token_scope_mismatch")
     if isinstance(payload, dict) and claim.get("allowed_fields") is not None:
         extra = set(payload) - set(claim["allowed_fields"])
         if extra:
@@ -222,7 +222,7 @@ def enforce(before, after, name, payload, outcome):
     violations = verify(before, after, name, payload)
     if not violations:
         return
-    spec = REGISTRY[name]
+    spec = CAPABILITIES[name]
     segments, snapshot = before
     compensation_failed = False
     if spec.side_effect in (SideEffect.EXTERNAL, SideEffect.HOST) and spec.compensate:
@@ -261,63 +261,53 @@ def _rollback(state, segments, snapshot):
     parent.update(snapshot)
 
 
-def make_tool(name):
-    """把注册表条目包装成 StructuredTool，仅供模型绑定使用。"""
-    spec = REGISTRY[name]
+def make_tool(name: str) -> StructuredTool:
+    """构造模型可见的参数描述，所有执行必须经过 dispatch。"""
+    spec = REGISTRY.get(name)
+    if not spec or not spec.enabled or spec.origin is not Origin.NONE:
+        raise PermissionError("tool_not_available")
 
-    def execute():
-        state, actor, source, payload, outcome = _execution.get()
-        try:
-            # 第二道授权：入口已查过一次，执行时再查一次，
-            # 防止授权后状态变化（TOCTOU）。
-            current = policy.authorize(state, actor, name, source)
-        except PermissionError:
-            outcome.update(policy.latest.get() or {})
-            raise
-        if name == "get_evaluations":
-            # 忽略调用方 payload；两次决策的字段授权取交集，只能收窄不能扩大。
-            payload = [
-                f
-                for f in current["allowed_fields"]
-                if f in outcome["allowed_fields"]
-            ]
-            outcome["allowed_fields"] = payload
-        _self_check(outcome, name, actor, payload)
-        before = _snapshot(state, REGISTRY[name])
-        result = spec.handler(state, payload)
-        enforce(before, state, name, payload, outcome)
-        return json.dumps(result, ensure_ascii=False)
+    def reject_direct_call():
+        raise PermissionError("dispatch_required")
 
     return StructuredTool.from_function(
-        execute,
-        name=name,
-        description=spec.description or spec.scope,
-        args_schema=Empty,
+        reject_direct_call, name=name, description=spec.description, args_schema=Empty
     )
 
 
-# 模型绑定用的工具目录；dispatch 的执行路径不经过这里。
-CATALOG = {name: make_tool(name) for name in REGISTRY}
+CATALOG = {
+    name: make_tool(name)
+    for name, spec in REGISTRY.items()
+    if spec.enabled and spec.origin is Origin.NONE
+}
 
 
-def available(actor, state):
-    """计算绑定给模型的只读工具集：角色可见 + 无触发限制 + 未被禁用 + 已授权。"""
-    from security.policy import disabled  # 延迟导入避免循环依赖
-
-    active = policy.node.get()
-    if active:
-        state, ctx = policy.resolve(state, actor)
-        grants = ctx["grants"]
+def _read_access(actor: str, state: dict, assignments: dict) -> set[str]:
+    """对来源白名单、任务授权和工作区限制取交集。"""
+    if policy.node.get():
+        state, context = policy.resolve(state, actor)
+        grants = context["grants"]
     else:
-        grants = [v.scope for v in REGISTRY.values()]
-    blocked = disabled(state.get("workspace"), actor)
-    return [
-        CATALOG[name]
-        for name in sorted(TOOLS[actor])
-        if REGISTRY[name].origin is Origin.NONE
-        and name not in blocked
-        and REGISTRY[name].scope in grants
-    ]
+        # 管理端预览不产生执行授权，执行时仍需绑定真实节点。
+        grants = {spec.scope for spec in CAPABILITIES.values() if spec.enabled}
+    blocked = policy.disabled(state.get("workspace"), actor)
+    return {
+        name
+        for name in assignments.get(actor, ())
+        if name not in blocked
+        and CAPABILITIES[name].side_effect is SideEffect.NONE
+        and CAPABILITIES[name].scope in grants
+    }
+
+
+def readable_names(actor: str, state: dict) -> set[str]:
+    """返回节点允许使用的内部读取操作，不能用于模型绑定。"""
+    return _read_access(actor, state, WORKFLOW)
+
+
+def available(actor: str, state: dict) -> list[StructuredTool]:
+    """只向模型绑定该身份明确获准的正式工具。"""
+    return [CATALOG[name] for name in sorted(_read_access(actor, state, TOOLS))]
 
 
 async def _run(state, actor, name, source, payload, outcome):
@@ -334,8 +324,8 @@ async def _run(state, actor, name, source, payload, outcome):
         ]
         outcome["allowed_fields"] = payload
     _self_check(outcome, name, actor, payload)
-    before = _snapshot(state, REGISTRY[name])
-    result = REGISTRY[name].handler(state, payload)
+    before = _snapshot(state, CAPABILITIES[name])
+    result = CAPABILITIES[name].handler(state, payload)
     enforce(before, state, name, payload, outcome)
     return result
 
@@ -353,9 +343,19 @@ async def dispatch(state, actor, call, source, payload=None):
             raise ValueError("unexpected_tool_arguments")
         state, _ = policy.resolve(state, actor)
         outcome.update(policy.authorize(state, actor, name, source))
+        if not CAPABILITIES[name].enabled:
+            raise PermissionError("tool_disabled")
+        # 即使策略误放行，模型也不能通过猜测内部操作名来调用业务服务。
+        assignments = ASSIGNMENTS_BY_SOURCE.get(source, {})
+        if name not in assignments.get(actor, ()):
+            raise PermissionError("tool_not_available")
         result = await _run(state, actor, name, source, payload, outcome)
         status = "ok"
         return json.dumps(result, ensure_ascii=False)
+    except PermissionError as exc:
+        if outcome.get("decision") == "allow":
+            outcome.update(decision="deny", reason=str(exc))
+        raise
     finally:
         if not outcome:
             # 授权前就失败的调用也要留下拒绝记录。
@@ -365,7 +365,7 @@ async def dispatch(state, actor, call, source, payload=None):
         policy.latest.reset(decision_token)
         log(
             state,
-            "tool",
+            "tool" if name in REGISTRY or source == "model" else "operation",
             actor,
             name[:MAX_TOOL_NAME_LOGGED],
             status,
@@ -376,7 +376,7 @@ async def dispatch(state, actor, call, source, payload=None):
 
 
 async def invoke(state, actor, name, payload=None):
-    """工作流内部调用工具的便捷入口，最终汇入同一个 dispatch 管道。"""
+    """工作流调用后端操作或共享只读工具，沿用同一授权与审计路径。"""
     call = dict(name=name, args={}, id=uuid.uuid4().hex, type="tool_call")
     result = await dispatch(state, actor, call, "workflow", payload)
     return json.loads(result)

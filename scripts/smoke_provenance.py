@@ -57,10 +57,10 @@ def main():
     check("非 dict 跳过", audit([1, "x", dict()])["total"] == 1)
 
     # 8. registry 写工具实际打标
-    from tools.registry import REGISTRY
+    from backend.operations import OPERATIONS
 
     state = {"answers": [], "plan": [], "setup": {}}
-    REGISTRY["save_answer"].handler(
+    OPERATIONS["save_answer"].handler(
         state, dict(index=0, followup="", question="q", answer="a")
     )
     check("save_answer 实际打标", state["answers"][0].get(MARK_KEY) == EXTERNAL)
@@ -69,7 +69,7 @@ def main():
     from security.policy import node
 
     tok = node.set((state, {"actor": "evaluator"}))
-    hist = REGISTRY["get_interview_history"].handler(state, None)
+    hist = OPERATIONS["get_interview_history"].handler(state, None)
     node.reset(tok)
     check("history 裁剪标记", MARK_KEY not in hist[0])
     check("history 保留内容", hist[0]["question"] == "q")
@@ -79,7 +79,7 @@ def main():
 
     state["report"] = {"summary": "s"}
     state["setup"] = {"position": "P"}
-    exported = json.loads(REGISTRY["export_report"].handler(state, None))
+    exported = json.loads(OPERATIONS["export_report"].handler(state, None))
     check("export 含溯源标记", exported["answers"][0][MARK_KEY] == EXTERNAL)
 
     # 11. 公开投影裁掉标记

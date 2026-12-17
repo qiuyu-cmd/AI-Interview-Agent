@@ -2,14 +2,14 @@
 
 from copy import deepcopy
 
-from tools.executor import available
+from tools.executor import readable_names
 
 from .fields import project_evaluation
 from .policy import authorize
 
 # 各节点可见的 setup 字段白名单。
 VIEW_FIELDS = {
-    "planner": ("mode", "position", "experience", "difficulty", "focus", "count"),
+    "planner": ("focus", "count"),
     "interviewer": ("position", "experience", "difficulty", "style"),
     "supervisor": (),
     "evaluator": ("position", "focus", "rubric"),
@@ -29,7 +29,7 @@ OUTPUT_FIELDS = {
 def project(state, actor):
     """构造节点视图：先过节点级授权，再按白名单裁剪字段。"""
     decision = authorize(state, actor, "__node__", "runtime")
-    reads = {t.name for t in available(actor, state)}
+    reads = readable_names(actor, state)
     config = state["setup"]
     view = dict(
         id=state["id"],

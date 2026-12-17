@@ -34,7 +34,7 @@ def main():
         session="alice",
         actor="interviewer",
         tool="save_answer",
-        scope="{self}/answers",
+        scope="answer.write",
         allowed_fields=["index", "followup", "question", "answer"],
         version="abc123",
     )
@@ -99,8 +99,6 @@ def main():
         scope_token=scope_token.issue(dict(claim, allowed_fields=["index"]))
     )
 
-    # 模拟 _execution 上下文
-    token_var = executor._execution.set(("state", "interviewer", "src", {}, outcome_ok))
     try:
         executor._self_check(outcome_ok, "save_answer", "interviewer", {"index": 0})
         check("合规调用自验通过", True)
@@ -137,7 +135,6 @@ def main():
     except PermissionError as e:
         check("无 token 被拒", "invalid" in str(e))
 
-    executor._execution.reset(token_var)
 
     print(f"\n结果：{PASS} 通过，{FAIL} 失败")
     return FAIL == 0

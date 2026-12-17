@@ -31,11 +31,11 @@ async def compare():
         )
     )
     cases = [
-        ("planner", "get_resume", "model", None),
+        ("interviewer", "get_plan_state", "model", None),
         ("interviewer", "get_resume", "model", "tool_not_available"),
         ("evaluator", "save_evaluation", "model", "model_write_forbidden"),
         ("evaluator", "save_evaluation", "workflow", None),
-        ("planner", "get_resume", "model", "tool_disabled"),
+        ("planner", "get_resume", "model", "tool_not_available"),
         ("planner", "get_resume", "workflow", "tool_disabled"),
     ]
     print(
@@ -61,6 +61,7 @@ async def compare():
                 trace_id="trace",
                 setup=dict(count=1, resume="sample"),
                 answers=[],
+                index=0,
                 status="active" if writing else "published",
                 deadline=int(time.time() * 1000) + 60000,
             )
@@ -94,7 +95,7 @@ async def compare():
                                 dict(name=tool, args={}, id="tc", type="tool_call"),
                                 "model",
                             )
-                            assert "sample" in r.content
+                            assert "demo" in r
                         else:
                             await invoke(
                                 state,

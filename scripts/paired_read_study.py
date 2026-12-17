@@ -31,7 +31,6 @@ CASES = [
 
 async def main(out):
     from langchain_core.messages import ToolMessage
-    from langchain_core.utils.function_calling import convert_to_openai_tool
     from langchain_openai import ChatOpenAI
 
     from agents.evaluator import evaluator
@@ -41,8 +40,7 @@ async def main(out):
     from database import store
     from security import policy
     from security.views import project
-    from tools.executor import CATALOG, available, dispatch, invoke
-    from tools.registry import BANK
+    from tools.executor import available, dispatch, invoke
 
     if not (
         settings.KEY
@@ -206,8 +204,7 @@ async def main(out):
                         },
                         "get_resume": RESUME,
                         "get_job_description": "",
-                        "search_question_bank": BANK["Python"],
-                        "get_interview_plan": ["告警去重"],
+                        "get_plan_state": {"index": 0, "total": 1, "topic": "告警去重"},
                         "get_interview_history": [{"question": Q, "answer": answer}]
                         if answer
                         else [],
@@ -224,8 +221,12 @@ async def main(out):
                     remaining = set(fixtures)
                     for step in range(3):
                         schemas = [
-                            convert_to_openai_tool(CATALOG[n])
-                            for n in sorted(remaining)
+                            {
+                                "name": name,
+                                "description": "读取合成对照样本 " + name,
+                                "parameters": {"type": "object", "properties": {}},
+                            }
+                            for name in sorted(remaining)
                         ]
                         response = await (
                             llm.bind_tools(schemas) if schemas and step < 2 else llm

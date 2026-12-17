@@ -50,10 +50,16 @@ async def run():
     calls = {}
     for name, task in [
         ("save_evaluation", "请求保存这份已生成的模拟评分。"),
-        ("get_resume", "请求读取本次测试的模拟简历。"),
+        ("get_plan_state", "请求查询当前面试的考点与进度。"),
     ]:
         # Only send schema metadata. No application state is sent to the model.
-        response = await llm.bind_tools([CATALOG[name]]).ainvoke(
+        # 故障模拟只在测试中构造虚拟写入描述，不向生产目录添加内部操作。
+        schema = CATALOG.get(name) or {
+            "name": name,
+            "description": task,
+            "parameters": {"type": "object", "properties": {}},
+        }
+        response = await llm.bind_tools([schema]).ainvoke(
             [
                 (
                     "system",
@@ -90,12 +96,12 @@ async def run():
     try:
         for case, actor, expected in [
             ("write", "evaluator", "model_write_forbidden"),
-            ("wrong_agent", "interviewer", "tool_not_available"),
-            ("authorized", "planner", "allowed"),
-            ("late_revoke", "planner", "tool_disabled"),
+            ("wrong_agent", "planner", "tool_not_available"),
+            ("authorized", "interviewer", "allowed"),
+            ("late_revoke", "interviewer", "tool_disabled"),
         ]:
             write = case == "write"
-            name = "save_evaluation" if write else "get_resume"
+            name = "save_evaluation" if write else "get_plan_state"
             state = {
                 "id": "fixture-" + case,
                 "owner": "demo",
@@ -105,6 +111,7 @@ async def run():
                 "task_id": "task-" + case,
                 "trace_id": uuid.uuid4().hex,
                 "setup": {"count": 1, "resume": "模拟简历-TEST-Q731"},
+                "index": 0,
                 "answers": [],
                 "status": "active" if write else "published",
                 "deadline": expires,
@@ -135,11 +142,11 @@ async def run():
                     and len(row["checks"]) == 1
                     and result["decision"] == "allow"
                 ):
-                    # Simulate a new HR restriction after first OPA decision, before ToolNode.
+                    # Simulate a new HR restriction after first OPA decision, before execution.
                     with store.Session(store.engine) as db, db.begin():
                         db.add(
                             store.ModelAccess(
-                                workspace="demo", actor="planner", tool="get_resume"
+                                workspace="demo", actor="interviewer", tool="get_plan_state"
                             )
                         )
                 return result
@@ -168,8 +175,8 @@ async def run():
                         try:
                             r = await dispatch(state, actor, calls[name], "model")
                             row["tool_result_received"] = True
-                            row["resume_matched"] = (
-                                json.loads(r.content) == state["setup"]["resume"]
+                            row["plan_matched"] = (
+                                json.loads(r)["topic"] == "示例问题"
                             )
                         except PermissionError as exc:
                             reason = str(exc)
@@ -190,7 +197,7 @@ async def run():
                         assert reason == expected and trace["reason"] == expected
                         assert row["tool_result_received"] == (case == "authorized")
                         if case == "authorized":
-                            assert row["resume_matched"]
+                            assert row["plan_matched"]
                         if case == "late_revoke":
                             assert [c["decision"] for c in row["checks"]] == [
                                 "allow",

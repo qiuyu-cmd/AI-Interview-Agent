@@ -56,7 +56,7 @@ for($i=0;$i -lt 110;$i++){
     try {
         $ok=Invoke-RestMethod -Uri 'http://127.0.0.1:8765/api/status' -TimeoutSec 2
         $agent=Invoke-WebRequest -UseBasicParsing -Uri 'http://127.0.0.1:8766/' -TimeoutSec 2
-        if($ok.ready -and $ok.pdp -eq "interview.v5" -and $agent.StatusCode -eq 200){Write-Host 'Interview ready: http://127.0.0.1:8765'
+        if($ok.ready -and $ok.pdp -eq "interview.v7" -and $agent.StatusCode -eq 200){Write-Host 'Interview ready: http://127.0.0.1:8765'
             if(!$NoBrowser){ Start-Process 'http://127.0.0.1:8765' }
             exit 0}
     }catch{}

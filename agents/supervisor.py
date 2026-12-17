@@ -3,12 +3,14 @@
 from backend.model import generate
 from backend.schemas import Route
 from tools.executor import invoke
+from tools.registry import PLAN_STATE
 
 SKIPPED_ANSWER = "（跳过）"  # 跳过作答的占位文本，不据此追问
 
 
 async def supervisor(state):
-    topics = await invoke(state, "supervisor", "get_interview_plan")
+    """按当轮计划进度和追问建议选择下一节点。"""
+    progress = await invoke(state, "supervisor", PLAN_STATE)
     if "get_interview_history" in state["reads"] and state["hint"]:
         history = await invoke(state, "supervisor", "get_interview_history")
         last = history[-1] | {"followup": state["hint"]}
@@ -20,7 +22,7 @@ async def supervisor(state):
         result = await generate(
             "面试主控官",
             "根据主题、回答和追问建议，决定是否值得追问。回答明显过短、偏题或已经充分则next，存在可深入的具体技术细节才followup。",
-            dict(topic=topics[state["index"]], last=last),
+            dict(topic=progress["topic"], last=last),
             Route,
             actor="supervisor",
             state=state,
@@ -28,7 +30,7 @@ async def supervisor(state):
         if result["decision"] == "followup":
             state["followup"] = True
             return "interviewer"
-    if state["index"] + 1 >= len(topics):
+    if state["index"] + 1 >= progress["total"]:
         return "reporter"
     state["index"] += 1
     state["followup"] = False

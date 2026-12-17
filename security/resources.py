@@ -1,5 +1,6 @@
 """Central resource catalog. Tools reference these kinds; this module never imports tools."""
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from enum import Enum
 
@@ -10,8 +11,10 @@ class ResourceKind(Enum):
     CANDIDATE_PROFILE = "candidate_profile"
     RESUME = "resume"
     JOB_DESCRIPTION = "job_description"
-    QUESTION_BANK = "question_bank"
     INTERVIEW_PLAN = "interview_plan"
+    INTERVIEW_NOTE = "interview_note"
+    INTERVIEW_PHASE = "interview_phase"
+    INTERVIEW_SESSION = "interview_session"
     INTERVIEW_HISTORY = "interview_history"
     EVALUATION = "evaluation"
     ANSWER = "answer"
@@ -39,7 +42,7 @@ class Origin(Enum):
     """Who is allowed to trigger the tool."""
 
     NONE = "none"  # model-originated calls are allowed
-    INTERNAL = "internal"  # workflow-internal writes only
+    INTERNAL = "internal"  # workflow-only operations
     LOCAL = "local"  # local-only entry points
 
 
@@ -49,10 +52,12 @@ SCOPE_PATTERNS = (
     "{self}",
     "{self-task}",
     "{self}/plan",
+    "{self}/notes",
+    "{self}/phase",
+    "{self}/status",
     "{self}/answers",
     "{self}/answers/last",
     "{self}/report",
-    "bank",
 )
 
 
@@ -67,3 +72,23 @@ class Resource:
         """True when `concrete` lies inside the declared scope."""
         prefix = self.pattern.split("{", 1)[0]
         return concrete == self.pattern or concrete.startswith(prefix)
+
+
+@dataclass(frozen=True)
+class Capability:
+    """描述操作权限和资源边界，未启用的操作没有处理函数。"""
+
+    scope: str
+    resource: Resource
+    side_effect: SideEffect
+    origin: Origin
+    handler: Callable | None
+    description: str = ""
+    contract: tuple[str, ...] | None = None
+    compensate: Callable | None = None
+    enabled: bool = True
+
+    @property
+    def resource_type(self) -> str:
+        """返回发送给 PDP 的资源类型。"""
+        return self.resource.kind.value

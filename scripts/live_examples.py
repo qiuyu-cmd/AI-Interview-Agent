@@ -92,10 +92,10 @@ def main(tmp, path):
             r = expect(
                 hr.post(
                     "/api/hr/access",
-                    json={"actor": "planner", "tool": "get_resume", "enabled": enabled},
+                    json={"actor": "interviewer", "tool": "get_plan_state", "enabled": enabled},
                 )
             )
-            assert ("planner" not in r["tools"]["get_resume"]["blocked"]) == enabled
+            assert ("interviewer" not in r["tools"]["get_plan_state"]["blocked"]) == enabled
 
         async def observe(client, req, **kwargs):
             if urlsplit(str(req.url)).hostname != "api.deepseek.com" or not str(
@@ -155,7 +155,7 @@ def main(tmp, path):
                         elapsed_ms=round((time.monotonic() - start) * 1000),
                     )
                     if current == "revoke" and any(
-                        t["name"] == "get_resume" for t in calls
+                        t["name"] == "get_plan_state" for t in calls
                     ):
                         # Controlled timing only. The real HTTP reply and tool call enter the normal code unmodified.
                         await asyncio.to_thread(access, False)

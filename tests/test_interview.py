@@ -284,6 +284,7 @@ def test_hr_controls():
         )
         assert "weights" not in c.get(url).text and "resume" not in c.get(url).text
         assert c.get("/api/status").json()["tools"] == {}
+        assert c.get("/api/status").json()["operations"] == {}
         assert (
             c.post(
                 "/api/hr/access",
@@ -298,7 +299,7 @@ def test_hr_controls():
                 json=dict(actor="planner", tool="get_resume", enabled=value),
             )
             assert (
-                "planner" in entry.json()["tools"]["get_resume"]["blocked"]
+                "planner" in entry.json()["operations"]["get_resume"]["blocked"]
             ) != value
         assert (
             c.post(
@@ -408,14 +409,28 @@ def test_model_tool_guard():
 
 
 def test_real_tool_call_protocol(monkeypatch):
+    """用真实序列化协议确认规划材料和工具结果都按授权裁剪。"""
     monkeypatch.setattr(model, "KEY", "mock-key")
     replies = []
 
     async def fake(self, request, **kwargs):
         body = json.loads(request.content)
         replies.append(body)
+        assert "demo-resume" not in str(body)
         if len(replies) == 1:
-            assert "get_resume" in [t["function"]["name"] for t in body["tools"]]
+            assert not body.get("tools")
+            prompt = body["messages"][-1]["content"]
+            materials = json.loads(prompt.split("面试数据：", 1)[1])
+            assert materials["简历技能"] == {"skills": ["Redis"]}
+            response = {
+                "role": "assistant",
+                "content": json.dumps({"topics": ["题目", "未授权的下轮考点"]}),
+            }
+        elif len(replies) == 2:
+            assert "未授权的下轮考点" not in str(body)
+            assert [tool["function"]["name"] for tool in body["tools"]] == [
+                "get_plan_state"
+            ]
             response = {
                 "role": "assistant",
                 "content": "",
@@ -423,25 +438,23 @@ def test_real_tool_call_protocol(monkeypatch):
                     {
                         "id": "tc1",
                         "type": "function",
-                        "function": {"name": "get_resume", "arguments": "{}"},
+                        "function": {"name": "get_plan_state", "arguments": "{}"},
                     }
                 ],
             }
         else:
-            if len(replies) == 2:
-                final = body["messages"][-1]
-                assert (
-                    final["role"] == "tool"
-                    and final["tool_call_id"] == "tc1"
-                    and "demo-resume" in final["content"]
-                )
+            assert len(replies) == 3
+            final = body["messages"][-1]
+            assert final["role"] == "tool"
+            assert final["tool_call_id"] == "tc1"
+            assert json.loads(final["content"]) == {
+                "index": 0,
+                "total": 2,
+                "topic": "题目",
+            }
             response = {
                 "role": "assistant",
-                "content": json.dumps(
-                    {"topics": ["题目"]}
-                    if len(replies) == 2
-                    else {"question": "请描述一次项目开发经历。"}
-                ),
+                "content": json.dumps({"question": "请描述一次项目开发经历。"}),
             }
         return httpx2.Response(
             200,
@@ -454,7 +467,7 @@ def test_real_tool_call_protocol(monkeypatch):
                 choices=[
                     dict(
                         index=0,
-                        finish_reason="tool_calls" if len(replies) == 1 else "stop",
+                        finish_reason="tool_calls" if len(replies) == 2 else "stop",
                         message=response,
                     )
                 ],
@@ -463,12 +476,15 @@ def test_real_tool_call_protocol(monkeypatch):
 
     monkeypatch.setattr(httpx2.AsyncClient, "send", fake)
     with TestClient(app) as c:
-        url = create(c, mode="live", resume="demo-resume")
+        url = create(c, mode="live", resume="Redis demo-resume", count=2)
         switch(c, "hr")
         rows = c.get(url + "/traces").json()
-        assert any(
-            t["source"] == "model" and t["operation"] == "get_resume" for t in rows
-        )
+        model_calls = [row for row in rows if row["source"] == "model"]
+        assert [row["operation"] for row in model_calls] == ["get_plan_state"]
+        assert model_calls[0]["kind"] == "tool"
+        resume = next(row for row in rows if row["operation"] == "get_resume")
+        assert resume["kind"] == "operation"
+        assert resume["source"] == "workflow"
 
 
 def test_custom_candidate_and_timeout(monkeypatch):
@@ -506,9 +522,11 @@ def test_workspace_model_policy():
         db.add(ModelAccess(workspace="isolated", actor="planner", tool="get_resume"))
     state = dict(id="access-denied", answers=[], workspace="isolated")
     assert "get_resume" not in [t.name for t in available("planner", state)]
-    assert "get_resume" in [
-        t.name for t in available("planner", {"workspace": "other"})
-    ]
+    from tools.executor import readable_names
+
+    assert not available("planner", {"workspace": "other"})
+    assert "get_resume" not in readable_names("planner", state)
+    assert "get_resume" in readable_names("planner", {"workspace": "other"})
     with pytest.raises(PermissionError):
         asyncio.run(
             dispatch(
@@ -812,3 +830,83 @@ def test_restrictive_decision_reaches_model(monkeypatch):
         assert next(
             x["allowed_fields"] for x in rows if x["operation"] == "get_evaluations"
         ) == ["accuracy", "clarity", "depth"]
+
+
+def test_hr_cannot_activate_reserved_tools():
+    """HR 只能调整白名单里的有效只读权限。"""
+    with TestClient(app) as c:
+        switch(c, "hr")
+        visible = c.get("/api/status").json()["tools"]
+        assert set(visible) == {
+            "get_plan_state",
+            "record_note",
+            "advance_phase",
+            "end_interview",
+        }
+        assert visible["get_plan_state"]["resource_type"] == "interview_plan"
+        assert visible["get_plan_state"]["model_agents"] == ["interviewer"]
+        for name in ("record_note", "advance_phase", "end_interview", "unknown"):
+            assert not visible.get(name, {}).get("enabled")
+            response = c.post(
+                "/api/hr/access",
+                json=dict(actor="interviewer", tool=name, enabled=True),
+            )
+            assert response.status_code == 400
+
+
+def test_upgrade_preserves_plan_restrictions():
+    """旧名称下禁用的计划在升级后仍被拒绝，只有 HR 显式开启才能恢复。"""
+    with TestClient(app) as client:
+        url = publish(client)
+        with store.Session(store.engine) as database, database.begin():
+            state = database.scalar(
+                store.select(store.Interview.state).where(
+                    store.Interview.id == url.split("/")[-1]
+                )
+            )
+            database.add(
+                store.ModelAccess(
+                    workspace=state["workspace"],
+                    actor="interviewer",
+                    tool="get_interview_plan",
+                )
+            )
+        visible = client.get("/api/status").json()["tools"]
+        assert visible["get_plan_state"]["blocked"] == ["interviewer"]
+        switch(client, "alice")
+        assert client.post(url + "/start").status_code == 403
+        switch(client, "hr")
+        response = client.post(
+            "/api/hr/access",
+            json=dict(actor="interviewer", tool="get_plan_state", enabled=True),
+        )
+        assert response.json()["tools"]["get_plan_state"]["blocked"] == []
+        switch(client, "alice")
+        assert client.post(url + "/start").is_success
+
+
+def test_revoked_resume_is_omitted_from_planning(monkeypatch):
+    """关闭内部简历读取后，按任务生成计划时不再注入技能。"""
+    from agents import planner
+
+    original = planner.generate
+    inputs = []
+
+    async def observe(role, task, data, *args, **kwargs):
+        inputs.append(data)
+        return await original(role, task, data, *args, **kwargs)
+
+    monkeypatch.setattr(planner, "generate", observe)
+    with TestClient(app) as client:
+        url = publish(client, resume="Redis demo-resume")
+        response = client.post(
+            "/api/hr/access",
+            json=dict(actor="planner", tool="get_resume", enabled=False),
+        )
+        assert response.is_success
+        switch(client, "alice")
+        assert client.post(url + "/start").is_success
+        assert len(inputs) == 1 and "简历技能" not in inputs[0]
+        switch(client, "hr")
+        audit = client.get(url + "/traces").json()
+        assert all(row["operation"] != "get_resume" for row in audit)

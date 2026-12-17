@@ -34,9 +34,9 @@ def check(name, condition, detail=""):
 # ---------------------------------------------------------------------------
 # 隔离的注册表与策略层（沿用 smoke_executor 手法）
 # ---------------------------------------------------------------------------
-import tools.registry as registry
+from security.catalog import CAPABILITIES
 
-original_registry = dict(registry.REGISTRY)
+original_registry = dict(CAPABILITIES)
 
 logs = []
 
@@ -78,7 +78,7 @@ def _fake_authorize(state, actor, name, source):
                 session="smoke-user",
                 actor=actor,
                 tool=name,
-                scope=registry.REGISTRY[name].scope,
+                scope=CAPABILITIES[name].scope,
                 allowed_fields=None,
                 version="smoke-version",
             )

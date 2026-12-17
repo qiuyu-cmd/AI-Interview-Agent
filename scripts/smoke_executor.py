@@ -6,6 +6,7 @@
 """
 
 import asyncio
+import dataclasses
 import io
 import json
 import os
@@ -58,11 +59,13 @@ def fake_handler(state, payload):
 
 
 # 构造一个隔离的注册表副本，把 handler 换掉
-import tools.registry as registry
+from security.catalog import CAPABILITIES
 
-original_registry = dict(registry.REGISTRY)
-for name, spec in registry.REGISTRY.items():
-    object.__setattr__(spec, "handler", fake_handler)
+test_handlers = {
+    name: dataclasses.replace(spec, handler=fake_handler)
+    for name, spec in CAPABILITIES.items()
+    if spec.enabled
+}
 
 # 模拟策略决策：默认 allow，可切换为 deny
 decisions = {"mode": "allow", "fields": ["accuracy", "clarity", "depth", "evidence", "suggestion"]}
@@ -86,7 +89,7 @@ def fake_authorize(state, actor, name, source):
                 session="smoke-user",
                 actor=actor,
                 tool=name,
-                scope=executor.REGISTRY[name].scope,
+                scope=CAPABILITIES[name].scope,
                 allowed_fields=decisions["fields"],
                 version="smoke-version",
             )
@@ -116,6 +119,7 @@ fake_latest = FakeLatest()
 
 fake_policy = type(sys)("security.policy")
 fake_policy.authorize = fake_authorize
+fake_policy.disabled = lambda workspace, actor: set()
 fake_policy.latest = fake_latest
 fake_policy.node = type(sys)("x")
 fake_policy.node.get = lambda: None
@@ -203,7 +207,7 @@ async def main():
     check("invoke 返回 dict", isinstance(result, dict) and result.get("ok") is True)
 
     # 9. available 过滤：写工具不出现
-    full_grants = [s.scope for s in registry.REGISTRY.values()]
+    full_grants = [s.scope for s in CAPABILITIES.values()]
     fake_ctx = dict(actor="reporter", grants=full_grants)
     with patch.object(
         executor.policy,
@@ -215,11 +219,10 @@ async def main():
             "node",
             type("N", (), {"get": lambda self: (STATE, fake_ctx)})(),
         ):
-            with patch("security.policy.disabled", lambda ws, actor: set()):
-                tools = executor.available("reporter", STATE)
+            tools = executor.available("reporter", STATE)
     names = {t.name for t in tools}
     check("available 不含写工具", "save_answer" not in names and "generate_report" not in names)
-    check("available 含 reporter 的只读工具", "get_interview_history" in names,
+    check("报告模型不能自主读取内部历史", not names,
           f"实际可用: {sorted(names)}")
 
     print(f"\n结果：{PASS} 通过，{FAIL} 失败")
@@ -227,8 +230,6 @@ async def main():
 
 
 if __name__ == "__main__":
-    ok = asyncio.run(main())
-    # 恢复注册表
-    for name, spec in original_registry.items():
-        pass
+    with patch.dict(CAPABILITIES, test_handlers):
+        ok = asyncio.run(main())
     sys.exit(0 if ok else 1)

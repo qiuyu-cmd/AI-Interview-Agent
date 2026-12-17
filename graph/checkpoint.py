@@ -12,6 +12,7 @@ from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
 
 from backend.model import mode
 from database import store
+from security.catalog import GRANTS
 
 from .workflow import build
 
@@ -28,10 +29,9 @@ async def run(state, event, text=""):
 
     version = len(state["answers"])
     # 工作区读取策略变化会使旧的可恢复快照失效，故纳入 trace 派生因子。
-    from tools.registry import TOOLS  # 延迟导入避免循环依赖
 
     restrictions = {
-        actor: sorted(policy.disabled(state.get("workspace"), actor)) for actor in TOOLS
+        actor: sorted(policy.disabled(state.get("workspace"), actor)) for actor in GRANTS
     }
     identity = json.dumps(
         [

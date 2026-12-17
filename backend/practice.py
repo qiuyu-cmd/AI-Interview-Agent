@@ -9,6 +9,9 @@ PLAN_TOPICS = (
     "说说最困难的一次协作。",
     "如果重做这个项目，你会改变什么？",
     "你下一步打算学习什么？",
+    "遇到意见分歧时，你如何推动团队达成一致？",
+    "请举例说明你如何验证交付质量。",
+    "时间不足时，你如何决定工作优先级？",
 )
 MAX_TOPICS = 8
 
@@ -16,15 +19,12 @@ MAX_TOPICS = 8
 def fixture(name, data):
     """按 schema 名返回确定性的演练输出。"""
     if name == "Plan":
-        topics = [PLAN_TOPICS[0], *data["search_question_bank"], *PLAN_TOPICS[1:]]
-        return {"topics": topics[:MAX_TOPICS]}
+        return {"topics": list(PLAN_TOPICS[:MAX_TOPICS])}
     if name == "Question":
         has_history = bool(data.get("history"))
         if data.get("followup") and has_history:
             excerpt = data["history"][-1]["answer"][:28]
-            return {
-                "question": f"你提到“{excerpt}”。可以用具体数据说明改进效果吗？"
-            }
+            return {"question": f"你提到“{excerpt}”。可以用具体数据说明改进效果吗？"}
         return {"question": data["topic"]}
     if name == "Route":
         return {"decision": "followup"}
