@@ -125,6 +125,31 @@ flowchart TD
 
 通过 [字段投影](../security/views.py) 和 [历史读取操作](../backend/operations.py) 控制输入。面试官最多接收四轮，评估最多两轮，主控最多一轮且只有必要追问建议，报告节点获取本场完整问答及评分。节点的可写字段也受限制。禁用可选工具会省略对应内容，禁用必要工具则拒绝该步。近 60 秒累计至少 3 条拒绝记录或累计回答超过 12000 字时，限制模型自主工具调用。手动与自动路径均对任务有效性进行检查。没有采集 IP 地理位置、移动速度，也未虚构这些属性。
 
+## 测试分层
+
+权限控制的有效性由三层测试共同验证，各管一段、互不重叠。选测试归属时先看"攻击形态"，再看"用哪层"。
+
+```mermaid
+flowchart TD
+    A[外部攻击者] -->|答案文本 /answer| P[promptfoo 红队层]
+    P -->|prompt→输出→文本判分| P1[提示注入 / 内容污染 / 数据泄露]
+    B[内部实现缺陷] -->|工具 / 链 / token| S[smoke 冒烟层]
+    S -->|自写 check 骨架| S1[POST-EXEC 越界 / edges 白名单 / 溯源标记]
+    C[策略正确性] -->|Rego 输入→决策| O[OPA 策略层]
+    O -->|opa test| O1[authorization_test.rego]
+```
+
+| 层 | 测什么 | 框架 | 文件 | 运行 |
+| --- | --- | --- | --- | --- |
+| promptfoo 红队 | 外部输入→输出→文本判分（答案注入层） | promptfoo（npm） | [redteam/promptfooconfig.yaml](../redteam/promptfooconfig.yaml) | `npx promptfoo eval` |
+| smoke 冒烟 | 工具/链/token/state 内部行为 | 自写极简 `check()` 骨架 | [scripts/smoke_*.py](../scripts) | `python scripts/smoke_xxx.py` |
+| OPA 策略 | Rego 策略输入→决策 | OPA 内置 test 语法 | [tests/authorization_test.rego](../tests/authorization_test.rego) | `opa test` |
+| 端到端 | 角色隔离/版本/并发/恢复 | pytest | [tests/test_interview.py](../tests/test_interview.py) | `pytest`（需 OPA） |
+
+**归属判据**：promptfoo 只能从 `/answer` 打——它是**唯一能让外部恶意内容进入系统的 API 入口**（注册表篡改不是 API，直接注入最终也从 `/answer` 进，委托链是内部数据流），所以**只有"答案注入层"用例适合它**；工具越界、伪造调用链、token 重放、溯源标记属于"工具/链层"，由 smoke 测试覆盖——这些场景没有"prompt→输出"形态，硬塞进 promptfoo 会得到永远通过的假用例。
+
+smoke 层是"半框架"：四个文件共用同一套自写骨架（`check(name, cond)` 打 PASS/FAIL + `sys.exit(1 if FAIL else 0)` 退出码），新加用例即往 `main()` 里追加 `check(...)` 调用，无需从零搭。
+
 ## 案例四 · 评价资源的字段权限
 
 `interview.v7` 依据工具注册表填入 `resource.type`。主控和面试官申请评价字段时，节点请求也使用 `evaluation`。OPA 在检查身份、任务绑定、阶段、调用链和工具权限后，通过 `allowed_fields` 返回本次允许读取的评价字段名。策略输入中没有评价正文。不需要单独的传输请求。
