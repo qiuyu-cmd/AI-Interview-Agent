@@ -3,6 +3,7 @@
 import asyncio
 import time
 
+from backend import phases
 from database import store
 from graph.checkpoint import run
 
@@ -21,7 +22,7 @@ CANDIDATE_FIELDS = (
     "candidate_name",
 )
 CANDIDATE_SETUP_FIELDS = ("position", "count", "mode", "duration", "scheduled_at")
-ANSWER_FIELDS = ("question", "answer", "index", "followup")
+ANSWER_FIELDS = ("question", "answer", "index", "followup", "phase")
 
 
 def public(state):
@@ -30,10 +31,15 @@ def public(state):
     out["setup"] = {
         k: state["setup"][k] for k in CANDIDATE_SETUP_FIELDS if k in state["setup"]
     }
+    if state.get("phase"):
+        out["phase"] = phases.progress(state)
+        if state["status"] == "done":
+            out["closing_message"] = state["closing_message"]
     if state["status"] == "active":
         out["question"] = state["question"]
         out["answers"] = [
-            {k: a[k] for k in ANSWER_FIELDS} for a in state["answers"]
+            {key: row[key] for key in ANSWER_FIELDS if key in row}
+            for row in state["answers"]
         ]
     return out
 
@@ -55,6 +61,7 @@ async def start(sid, owner):
             if expired(state):
                 # 已过期：强制走 end 事件收尾，不再继续答题。
                 final = await asyncio.wait_for(run(state, "end"), RUN_TIMEOUT_SECONDS)
+                phases.mark_ready(final, int(time.time() * 1000))
                 store.save(final, len(state["answers"]) + 1, lease)
                 return final
             return state
@@ -65,6 +72,7 @@ async def start(sid, owner):
             raise store.Conflict("还未到开始时间")
         state = await asyncio.wait_for(run(state, "start"), RUN_TIMEOUT_SECONDS)
         state["started_at"] = int(time.time() * 1000)
+        phases.mark_ready(state, state["started_at"])
         state["deadline"] = state["started_at"] + state["setup"]["duration"] * 60_000
         store.save(state, 0, lease)
         return state
@@ -94,6 +102,7 @@ async def advance(sid, owner, answer=None, *, room=None):
         text = answer.answer if answer else ""
         event = "answer" if answer else "end"
         final = await asyncio.wait_for(run(state, event, text), RUN_TIMEOUT_SECONDS)
+        phases.mark_ready(final, int(time.time() * 1000))
         expected_version = turn + int("started_at" in state)
         store.save(final, expected_version, lease, room)
         return final

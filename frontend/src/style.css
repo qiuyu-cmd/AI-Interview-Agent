@@ -826,3 +826,61 @@ summary {
   min-width: 0;
   overflow-wrap: anywhere;
 }
+
+.phase-track {
+  margin: 16px 0 18px;
+}
+.phase-track ol {
+  display: grid;
+  grid-template-columns: repeat(6, minmax(0, 1fr));
+  gap: 4px;
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+.phase-track li {
+  border-top: 4px solid var(--border);
+  padding-top: 7px;
+  text-align: center;
+  color: var(--sub);
+  font-size: 12px;
+}
+.phase-track li[data-past="true"] {
+  border-color: #79c1b4;
+}
+.phase-track li[aria-current="step"] {
+  border-color: var(--accent);
+  color: var(--accent);
+  font-weight: 700;
+}
+.phase-details,
+.phase-review {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-variant-numeric: tabular-nums;
+  color: var(--sub);
+}
+.phase-details {
+  margin-top: 10px;
+  font-size: 13px;
+}
+.phase-review {
+  padding: 10px 0;
+  border-bottom: 1px solid var(--border);
+}
+.phase-review strong,
+.closing-label {
+  color: var(--accent);
+}
+@media (max-width: 520px) {
+  .phase-track ol {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    row-gap: 10px;
+  }
+  .dialogue .sectiontitle {
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+}

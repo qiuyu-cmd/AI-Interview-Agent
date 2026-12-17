@@ -23,7 +23,7 @@ def run():
     def observe(payload):
         result = decide(payload)
         resource = payload.get("resource", {})
-        if resource.get("type") == "evaluation":
+        if resource.get("type") in {"evaluation", "interview_history"}:
             env = payload["environment"]
             examples.append(
                 {
@@ -35,7 +35,13 @@ def run():
                             k: resource[k] for k in ("type", "bound", "status")
                         },
                         "environment": {
-                            k: env[k] for k in ("history_enabled", "followup")
+                            k: env[k]
+                            for k in (
+                                "history_enabled",
+                                "followup",
+                                "phase",
+                                "stored_phase",
+                            )
                         },
                         "chain": {k: payload["chain"][k] for k in ("event", "parent")},
                     },
@@ -108,7 +114,11 @@ def run():
             assert not any(k in str(contexts[actor]) for k in score_fields)
             assert full["evidence"] not in str(contexts[actor])
         assert contexts["reporter"]["ratings"] == [{k: full[k] for k in score_fields}]
-        assert [r["allowed_fields"] for r in records] == [
+        history = [r for r in records if r["operation"] == "get_interview_history"]
+        assert history and all(
+            r["allowed_fields"] == ["question", "answer"] for r in history
+        )
+        assert [r["allowed_fields"] for r in records if r not in history] == [
             [],
             ["followup"],
             ["followup"],

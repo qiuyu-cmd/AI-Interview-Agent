@@ -17,6 +17,7 @@ from pydantic import ConfigDict
 from pydantic import StrictBool
 
 from backend import auth
+from backend import phases
 from backend import recruiting
 from backend import rooms
 from backend import service
@@ -297,6 +298,8 @@ def history(request: Request):
                     for k in ("position", "mode", "scheduled_at", "duration")
                 },
             )
+            if state.get("phase"):
+                row["phase"] = phases.progress(state)
             if request.state.role == "hr":
                 row.update(
                     resume_version=state.get("resume_version"),
@@ -344,6 +347,9 @@ def fetch(sid: str, request: Request):
         result = {k: state[k] for k in HR_INTERVIEW_FIELDS if k in state}
         # setup 里剔除简历原文，HR 只见元信息。
         result["setup"] = {k: v for k, v in state["setup"].items() if k != "resume"}
+        if state.get("phase"):
+            result["phase"] = phases.progress(state)
+            result["phase_history"] = state["phase_history"]
         if state["status"] == "done":
             result.update(report=state["report"], answers=state["answers"])
         return result

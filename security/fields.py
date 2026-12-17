@@ -1,22 +1,34 @@
 """校验 PDP 响应中的字段授权，并按授权清单投影评分记录。"""
 
-from backend.schemas import Evaluation
-
-# 评分维度字段；其余评分字段为文本。
+# 本地授权上限，和 Rego 取较小值。报告最多八道主问题及每题一次追问。
+HISTORY_LIMITS = {"interviewer": 4, "supervisor": 1, "evaluator": 2, "reporter": 16}
+HISTORY_FIELDS = ("question", "answer")
+HISTORY = "get_interview_history"
 SCORE_FIELDS = frozenset({"accuracy", "clarity", "depth"})
+# 评分模型日后增加字段时，必须显式评审才允许报告员读取。
+REPORT_FIELDS = SCORE_FIELDS | {"evidence", "suggestion"}
+
+
+def valid_history_grant(actor: str, decision: dict) -> bool:
+    """只接受明确的问答字段与合法轮数，伪造的布尔值不能当作 1。"""
+    limit = decision.get("history_limit")
+    return (
+        decision.get("allowed_fields") == list(HISTORY_FIELDS)
+        and type(limit) is int
+        and 0 < limit <= HISTORY_LIMITS.get(actor, 0)
+    )
 
 
 def valid_fields(operation, fields):
     """PDP 返回的 allowed_fields 必须结构合法且与操作匹配。
 
-    以 schema 为上限做校验，防止畸形或过期的策略响应放大授权面。
+    以显式字段清单为上限做校验，防止畸形或过期的策略响应放大授权面。
     """
     if not isinstance(fields, list) or not all(isinstance(f, str) for f in fields):
         return False
     names = set(fields)
     has_duplicates = len(fields) != len(names)
-    is_known_field = names.issubset(Evaluation.model_fields)
-    if has_duplicates or not is_known_field:
+    if has_duplicates:
         return False
     if operation == "__node__":
         # 节点级授权最多只能拿到追问建议。
@@ -24,7 +36,7 @@ def valid_fields(operation, fields):
     return (
         operation == "get_evaluations"
         and SCORE_FIELDS <= names  # 评分字段缺一不可
-        and "followup" not in names  # 报告员不应看到追问建议
+        and names <= REPORT_FIELDS  # 报告员不应看到追问建议
     )
 
 

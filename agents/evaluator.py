@@ -1,14 +1,20 @@
 """评估代理：只对最后一轮回答评分，并可能给出追问方向。"""
 
+from backend import phases
 from backend.model import generate
 from backend.schemas import Evaluation
+from backend.schemas import note_content
 from tools.executor import invoke
+from tools.registry import RECORD_NOTE
 
 # 评估器可见的历史轮数上限（与 policy 侧的视图投影一致）。
 HISTORY_TURNS = 2
 
 
 async def evaluator(state):
+    """只有考察阶段进入评分，日常对话不写入分数。"""
+    if state.get("phase") in phases.DIALOGUE:
+        return
     history = await invoke(state, "evaluator", "get_interview_history")
     result = await generate(
         "面试评估员",
@@ -24,3 +30,8 @@ async def evaluator(state):
         state=state,
     )
     await invoke(state, "evaluator", "save_evaluation", result)
+    # 使用本轮已有依据，不增加模型调用，也不给模型指定资源的能力。
+    note = dict(
+        topic=state.get("phase", "quick"), content=note_content(result["evidence"])
+    )
+    await invoke(state, "evaluator", RECORD_NOTE, note)

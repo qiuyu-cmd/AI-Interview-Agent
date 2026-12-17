@@ -34,7 +34,37 @@ type Config = {
   jd: string;
   mode: string;
 };
+const phaseLabels = {
+  opening: "破冰开场",
+  experience: "经历深挖",
+  skills: "岗位能力",
+  behavioral: "行为面试",
+  qa: "候选人提问",
+  closing: "结束致谢",
+} as const;
+type PhaseName = keyof typeof phaseLabels;
+type PhaseProgress = {
+  name: PhaseName;
+  label: string;
+  step: number;
+  started_at: number;
+  limit_ms: number;
+  covered: number;
+  total: number;
+  coverage: number | null;
+};
+const closingTimeoutMs = 30_000;
+const audioDrainMs = 400;
+const phaseReasons: Record<string, string> = {
+  covered: "完成",
+  completed: "完成",
+  exhausted: "有跳过",
+  timeout: "阶段到时",
+  manual_end: "主动结束",
+  deadline: "面试到时",
+};
 type Turn = {
+  phase?: PhaseName;
   index: number;
   question: string;
   answer: string;
@@ -42,6 +72,9 @@ type Turn = {
   evaluation: any;
 };
 type Interview = {
+  phase?: PhaseProgress;
+  phase_history?: (PhaseProgress & { reason: string; elapsed_ms: number })[];
+  closing_message?: string;
   id: string;
   deadline?: number;
   candidate_name?: string;
@@ -81,6 +114,42 @@ function Timer({ start, end }: { start: number; end?: number }) {
     </span>
   );
 }
+function PhaseTrack({ phase }: { phase: PhaseProgress }) {
+  const [now, setNow] = useState(Date.now);
+  useEffect(() => {
+    const interval = window.setInterval(() => setNow(Date.now()), 1000);
+    return () => window.clearInterval(interval);
+  }, []);
+  const remaining = Math.ceil((phase.started_at + phase.limit_ms - now) / 1000);
+  return (
+    <div className="phase-track">
+      <ol aria-label="面试阶段">
+        {Object.entries(phaseLabels).map(([name, label], index) => (
+          <li
+            key={name}
+            data-past={index + 1 < phase.step}
+            aria-current={phase.name === name ? "step" : undefined}
+          >
+            {label}
+          </li>
+        ))}
+      </ol>
+      <div className="phase-details">
+        <span>
+          {phase.total
+            ? `本阶段已覆盖 ${phase.covered} / ${phase.total} 个考点`
+            : "本轮不计分"}
+        </span>
+        <span>
+          {remaining > 0
+            ? `本阶段剩余 ${Math.floor(remaining / 60)}:${String(remaining % 60).padStart(2, "0")}`
+            : "提交后进入下一阶段"}
+        </span>
+      </div>
+    </div>
+  );
+}
+
 function App() {
   const [view, change] = useState("home"),
     [session, setSession] = useState<Interview | null>(null);
@@ -147,6 +216,24 @@ function App() {
     ref.current = null;
     setSound("offline");
   };
+  function complete(next: Interview) {
+    current.current = next;
+    setSession(next);
+    setAuto(false);
+    talk.current = false;
+    change("completed");
+    clearTimeout(timer.current);
+    const voice = ref.current;
+    if (!next.closing_message || !voice?.ready) {
+      disconnect();
+      return;
+    }
+    // 收到结束语播放完成事件后再断开，失败或断网也不会阻塞完成页。
+    timer.current = window.setTimeout(disconnect, closingTimeoutMs);
+    void voice.speak().catch(() => {
+      if (ref.current === voice) disconnect();
+    });
+  }
   function navigate(where: string) {
     setAuto(false);
     setBarge(false);
@@ -184,6 +271,15 @@ function App() {
       return;
     const v = new Voice((event, text) => {
       if (ref.current !== v) return;
+      if (current.current?.status === "done") {
+        if (event === "spoken") {
+          clearTimeout(timer.current);
+          timer.current = window.setTimeout(disconnect, audioDrainMs);
+        } else if (["offline", "blocked", "tts_error"].includes(event)) {
+          disconnect();
+        }
+        return;
+      }
       if (event === "ready") {
         setSound("speaking");
         void v.speak();
@@ -234,8 +330,7 @@ function App() {
             setSession(next);
             current.current = next;
             if (next.status === "done") {
-              disconnect();
-              change("completed");
+              complete(next);
             }
           })
           .catch(() => setError("未能刷新本轮结果，请进入我的面试查看。"));
@@ -372,8 +467,7 @@ function App() {
       current.current = next;
       setDraft("");
       if (next.status === "done") {
-        disconnect();
-        change("completed");
+        complete(next);
       } else if (ref.current?.ready) {
         setSound("speaking");
         void ref.current.speak();
@@ -482,7 +576,8 @@ function App() {
           <section className="panel finish">
             <Check size={36} />
             <h2>面试已完成</h2>
-            <p>感谢参与，回答已提交给招聘团队。</p>
+            {s?.phase && <strong className="closing-label">{s.phase.label}</strong>}
+            <p>{s?.closing_message || "感谢参与，回答已提交给招聘团队。"}</p>
             <button className="primary" onClick={() => navigate("home")}>
               返回我的面试
             </button>
@@ -560,24 +655,26 @@ function App() {
                 <div className="panel dialogue">
                   <div className="sectiontitle">
                     <strong>
-                      第 {s.index + 1} / {s.setup.count} 题{" "}
+                      {s.phase && `阶段 ${s.phase.step} / 6 · ${s.phase.label}`}
+                      {(!s.phase || s.phase.total > 0) &&
+                        `${s.phase ? " · " : ""}第 ${s.index + 1} / ${s.setup.count} 题`}
                       {s.followup ? " · 追问" : ""}
                     </strong>
                     <button
                       disabled={!!busy || paused}
                       onClick={() => void submit("（跳过）")}
                     >
-                      跳过本题
+                      {s.phase?.name === "qa" ? "没有问题" : "跳过本题"}
                       <SkipForward size={14} />
                     </button>
                   </div>
-                  <div className="progress">
-                    <div
-                      style={{
-                        width: ((s.index + 1) / s.setup.count) * 100 + "%",
-                      }}
-                    />
-                  </div>
+                  {s.phase ? (
+                    <PhaseTrack phase={s.phase} />
+                  ) : (
+                    <div className="progress">
+                      <div style={{ width: ((s.index + 1) / s.setup.count) * 100 + "%" }} />
+                    </div>
+                  )}
                   <div className="messages">
                     {s.answers.map((a, i) => (
                       <React.Fragment key={i}>
@@ -602,7 +699,9 @@ function App() {
                     placeholder={
                       sound === "listening"
                         ? "正在听你说话…"
-                        : "用语音作答，或在这里输入回答…"
+                        : s.phase?.name === "qa"
+                          ? "请说出或输入一个问题，也可以选择「没有问题」"
+                          : "用语音作答，或在这里输入回答…"
                     }
                     value={draft}
                     onChange={(e) => setDraft(e.target.value)}
@@ -646,7 +745,7 @@ function App() {
                       }
                       onClick={() => void submit(draft)}
                     >
-                      提交回答
+                      {s.phase?.name === "qa" ? "提交问题" : "提交回答"}
                       <Send size={15} />
                     </button>
                   </div>
@@ -772,7 +871,9 @@ function App() {
                     )}
                     {Array.isArray(c.allowed_fields) && (
                       <small>
-                        评价字段权限 · {c.allowed_fields.join("、") || "无"}
+                        {c.operation === "get_interview_history"
+                          ? "问答字段权限"
+                          : "评价字段权限"} · {c.allowed_fields.join("、") || "无"}
                       </small>
                     )}
                     {c.parent && (
@@ -896,19 +997,39 @@ function ReportPage({ s, restart }: { s: Interview; restart: () => void }) {
           ),
       )}
       <TaskDetails task={s} />
+      {s.phase_history && (
+        <>
+          <h3>阶段回顾</h3>
+          {s.phase_history.map((stage) => (
+            <div key={stage.name} className="phase-review">
+              <strong>{stage.label}</strong>
+              <span>{stage.total ? `覆盖 ${stage.covered} / ${stage.total} 个考点` : "不计分"}</span>
+              <span>{Math.round(stage.elapsed_ms / 1000)} 秒</span>
+              <span>{phaseReasons[stage.reason]}</span>
+            </div>
+          ))}
+        </>
+      )}
       <h3>逐题回顾</h3>
       {s.answers.map((a, i) => (
         <details key={i}>
           <summary>
-            第 {a.index + 1} 题{a.followup ? " · 追问" : ""}　{a.question}
+            {a.phase && phaseLabels[a.phase]}
+            {a.evaluation && ` 第 ${a.index + 1} 题`}{a.followup ? " · 追问" : ""}　{a.question}
           </summary>
-          <p>候选人回答　{a.answer}</p>
-          <p>
-            准确性 {a.evaluation.accuracy}　清晰度 {a.evaluation.clarity}　深度{" "}
-            {a.evaluation.depth}
-          </p>
-          <p>评分依据　{a.evaluation.evidence}</p>
-          <p>改进方向　{a.evaluation.suggestion}</p>
+          <p>{a.phase === "qa" ? "候选人提问" : "候选人回答"}　{a.answer}</p>
+          {a.evaluation ? (
+            <>
+              <p>
+                准确性 {a.evaluation.accuracy}　清晰度 {a.evaluation.clarity}　深度{" "}
+                {a.evaluation.depth}
+              </p>
+              <p>评分依据　{a.evaluation.evidence}</p>
+              <p>改进方向　{a.evaluation.suggestion}</p>
+            </>
+          ) : (
+            <p>本轮不计分</p>
+          )}
         </details>
       ))}
       <button className="primary restart" onClick={restart}>

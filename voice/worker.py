@@ -93,9 +93,14 @@ class Worker:
             await self.send("tts_error")
 
     def play(self, state):
-        """状态为 active 时播报最新问题。"""
-        if state["status"] == "active":
-            self.reply = self.spawn(self.speak(state["question"], self.counter))
+        """只播报服务端保存的问题或结束语，客户端不能指定朗读内容。"""
+        text = (
+            state["question"]
+            if state["status"] == "active"
+            else state.get("closing_message")
+        )
+        if text:
+            self.reply = self.spawn(self.speak(text, self.counter))
 
     async def finish(self, rec):
         """收尾一轮识别：取最终文本并经授权 API 提交答案。"""
@@ -113,7 +118,9 @@ class Worker:
             state = await self.adapter.answer(text, self.turn)
             # 只报告快照状态变化；续跑与报告数据一律走授权 API。
             await self.send("updated", state["status"])
-            self.play(state)
+            # 结束语由前端收到完成快照后统一发起，避免自动模式重复播报。
+            if state["status"] == "active":
+                self.play(state)
         except Exception as exc:
             logging.warning("automatic turn failed %s", type(exc).__name__)
             await self.send("turn_error", text)
@@ -122,9 +129,7 @@ class Worker:
 
     async def listen(self, track):
         """消费候选人音频轨道：缓冲、识别、上报音量与部分结果。"""
-        stream = rtc.AudioStream(
-            track, sample_rate=STT_SAMPLE_RATE, num_channels=1
-        )
+        stream = rtc.AudioStream(track, sample_rate=STT_SAMPLE_RATE, num_channels=1)
         meter = 0
         try:
             async for event in stream:

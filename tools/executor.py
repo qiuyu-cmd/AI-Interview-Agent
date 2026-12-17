@@ -27,16 +27,22 @@ import uuid
 from langchain_core.tools import StructuredTool
 from pydantic import BaseModel
 from pydantic import ConfigDict
+from pydantic import ValidationError
 
+from backend.schemas import NoteInput
 from database.store import log
 from security import policy
 from security import scope_token
 from security.catalog import CAPABILITIES
 from security.catalog import WORKFLOW
+from security.fields import HISTORY
+from security.model_inputs import check_read
 from security.resources import Origin
 from security.resources import SideEffect
+from tools.registry import RECORD_NOTE
 from tools.registry import REGISTRY
 from tools.registry import TOOLS
+from tools.registry import expected_note
 
 ASSIGNMENTS_BY_SOURCE = {"model": TOOLS, "workflow": WORKFLOW}
 MAX_TOOL_NAME_LOGGED = 100  # 审计日志中工具名的截断长度
@@ -44,7 +50,7 @@ MAX_PATH_SEGMENTS = 4  # 脏路径追踪的最大深度；更深的变化按父�
 
 
 class Empty(BaseModel):
-    """所有工具都不接受参数：模型只能选择工具，不能填内容。"""
+    """模型端不接受参数。业务参数仅由授权工作流提供。"""
 
     model_config = ConfigDict(extra="forbid")
 
@@ -150,6 +156,11 @@ def verify(before, after, name, payload):
             violations.add(("scope", ()))
         return violations
     _, snapshot = before
+    if name == RECORD_NOTE:
+        # 只检查 notes 子树还不足以发现历史覆盖、额外追加或插入未授权字段。
+        expected = snapshot.get("notes", []) + [expected_note(snapshot)]
+        if after.get("notes") != expected:
+            violations.add(("append", ("notes",)))
     if not segments:
         # 会话级声明：授权范围就是整个 state，任何变化都是正常效果。
         return violations
@@ -188,7 +199,7 @@ class PostExecViolation(Exception):
     """POST-EXEC 核对发现副作用越界：状态已回滚，本次调用视为失败。"""
 
 
-def _self_check(outcome, name, actor, payload):
+def _self_check(outcome, name, actor, payload, state=None):
     """工具侧自验 scope token：不信任上游转述，只信任验签后的凭证。
 
     Confused Deputy 防御的第二层：PEP 已经集中授权过，工具仍要用
@@ -205,6 +216,11 @@ def _self_check(outcome, name, actor, payload):
         raise PermissionError("scope_token_actor_mismatch")
     if claim.get("scope") != CAPABILITIES[name].scope:
         raise PermissionError("scope_token_scope_mismatch")
+    if name == RECORD_NOTE:
+        if not state or claim.get("note_binding") != policy.note_binding(
+            state, payload
+        ):
+            raise PermissionError("scope_token_note_mismatch")
     if isinstance(payload, dict) and claim.get("allowed_fields") is not None:
         extra = set(payload) - set(claim["allowed_fields"])
         if extra:
@@ -310,23 +326,49 @@ def available(actor: str, state: dict) -> list[StructuredTool]:
     return [CATALOG[name] for name in sorted(_read_access(actor, state, TOOLS))]
 
 
+def _authorize(state, actor, name, source, payload):
+    """仅为笔记携带已规范化的参数，不向策略层转交其他业务正文。"""
+    if name == RECORD_NOTE:
+        return policy.authorize(state, actor, name, source, payload)
+    return policy.authorize(state, actor, name, source)
+
+
 async def _run(state, actor, name, source, payload, outcome):
     """授权后的执行段：二次授权、字段收窄、token 自验、POST-EXEC 核对。"""
     try:
-        current = policy.authorize(state, actor, name, source)
+        current = _authorize(state, actor, name, source, payload)
     except PermissionError:
         outcome.update(policy.latest.get() or {})
         raise
+    if name == HISTORY:
+        # 入口和执行前的轮数上限取较小值，工作流参数不能扩大读取范围。
+        payload = min(outcome["history_limit"], current["history_limit"])
+        outcome["history_limit"] = payload
     if name == "get_evaluations":
         # 两次决策的字段授权取交集，只能收窄不能扩大。
         payload = [
             f for f in current["allowed_fields"] if f in outcome["allowed_fields"]
         ]
         outcome["allowed_fields"] = payload
-    _self_check(outcome, name, actor, payload)
+    _self_check(outcome, name, actor, payload, state)
     before = _snapshot(state, CAPABILITIES[name])
-    result = CAPABILITIES[name].handler(state, payload)
+    try:
+        result = CAPABILITIES[name].handler(state, payload)
+    except Exception:
+        # 笔记处理器即使写到一半抛错，也不能保留部分修改。
+        if name == RECORD_NOTE:
+            _rollback(state, *before)
+            outcome.update(decision="deny", reason="note_write_failed")
+        raise
     enforce(before, state, name, payload, outcome)
+    if CAPABILITIES[name].side_effect is SideEffect.NONE:
+        active = policy.node.get()
+        context = active[1].get("model_input") if active else None
+        check_read(state, actor, name, outcome, result, context)
+    elif name != "export_report" and result is not None:
+        # 写操作没有读取权限，不能把写入结果当作读取内部状态的旁路。
+        _rollback(state, *before)
+        raise PermissionError("unexpected_write_result")
     return result
 
 
@@ -341,8 +383,18 @@ async def dispatch(state, actor, call, source, payload=None):
         # 入口契约：参数必须为空且调用必须带 id，其余一律拒绝。
         if call.get("args") != {} or not call.get("id"):
             raise ValueError("unexpected_tool_arguments")
+        # 仅评估工作流可传入笔记，工具名、来源和业务参数使用独立通道。
+        if name == RECORD_NOTE and source == "workflow" and actor == "evaluator":
+            try:
+                payload = NoteInput.model_validate(payload).model_dump()
+            except ValidationError:
+                # 不把包含被拒原文的 Pydantic 异常传到审计或调用者。
+                outcome.update(decision="deny", reason="invalid_note_arguments")
+                raise PermissionError("invalid_note_arguments") from None
+        elif name in REGISTRY and payload is not None:
+            raise PermissionError("unexpected_tool_payload")
         state, _ = policy.resolve(state, actor)
-        outcome.update(policy.authorize(state, actor, name, source))
+        outcome.update(_authorize(state, actor, name, source, payload))
         if not CAPABILITIES[name].enabled:
             raise PermissionError("tool_disabled")
         # 即使策略误放行，模型也不能通过猜测内部操作名来调用业务服务。
@@ -363,8 +415,11 @@ async def dispatch(state, actor, call, source, payload=None):
                 policy.latest.get() or dict(decision="deny", reason="invalid_call")
             )
         policy.latest.reset(decision_token)
+        # 参数校验可能在视图解析前就失败，审计仍绑定真实场次，不能采信自报 ID。
+        active = policy.node.get()
+        audit_state = active[0] if active else state
         log(
-            state,
+            audit_state,
             "tool" if name in REGISTRY or source == "model" else "operation",
             actor,
             name[:MAX_TOOL_NAME_LOGGED],
@@ -376,7 +431,7 @@ async def dispatch(state, actor, call, source, payload=None):
 
 
 async def invoke(state, actor, name, payload=None):
-    """工作流调用后端操作或共享只读工具，沿用同一授权与审计路径。"""
+    """工作流调用后端操作或正式工具，沿用同一授权与审计路径。"""
     call = dict(name=name, args={}, id=uuid.uuid4().hex, type="tool_call")
     result = await dispatch(state, actor, call, "workflow", payload)
     return json.loads(result)

@@ -1,5 +1,6 @@
 """规划代理：根据获准的岗位材料和技能标签生成主问题考点计划。"""
 
+from backend import phases
 from backend.model import generate
 from backend.schemas import Plan
 from tools.executor import invoke
@@ -38,15 +39,23 @@ async def planner(state):
     count = config["count"]
     materials["题量"] = count
     materials["考察维度"] = config.get("focus", "专业基础和项目经验")
+    layout = phases.topic_phases(count)
+    task = f"规划恰好{count}个不同的面试考点，结合目标岗位，每项简短具体，不提供答案。"
+    if layout:
+        materials["考点顺序"] = [phases.LABELS[phase] for phase in layout]
+        task += "严格按考点顺序逐项生成，经历题关注职责，能力题关注专业判断，行为题采用 STAR。"
     plan = await generate(
         "面试规划师",
-        f"为候选人规划恰好{count}个不同的主问题，每项写一个具体、简短的考点，结合岗位和项目经历，不要提供答案。",
+        task,
         materials,
         Plan,
         actor="planner",
         state=state,
     )
     topics = plan["topics"][:count]
+    if layout:
+        # 保持位置对齐，避免模型少给考点时将行为题填成技术题。
+        topics.extend(phases.example_topics(count)[len(topics) :])
     for topic in FALLBACK_TOPICS:
         if len(topics) >= count:
             break

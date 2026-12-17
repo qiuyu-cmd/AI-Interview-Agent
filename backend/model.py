@@ -18,6 +18,7 @@ from langchain_openai import ChatOpenAI
 from backend.settings import BASE
 from backend.settings import KEY
 from backend.settings import MODEL
+from security import policy
 from tools.executor import available
 from tools.executor import dispatch
 
@@ -66,6 +67,13 @@ def _is_retryable(exc, attempt):
 
 async def generate(role, task, data, schema, *, actor, state):
     """按角色生成一次结构化输出，期间允许模型自主调用只读工具。"""
+    # 工具的授权不能替代最终请求校验，禁止额外字段或在同名字段中替换数据。
+    _, context = policy.resolve(state, actor)
+    snapshot = context.get("model_input")
+    if snapshot is None or data != snapshot["expected"]:
+        decision = policy.latest.get() or {}
+        policy.latest.set(decision | dict(decision="deny", reason="model_input_denied"))
+        raise PermissionError("model_input_denied")
     if mode.get() == "local":
         from .practice import fixture  # 延迟导入避免循环依赖
 

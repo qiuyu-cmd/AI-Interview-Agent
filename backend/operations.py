@@ -3,7 +3,10 @@
 import json
 import re
 
+from backend import phases
 from backend.schemas import Evaluation
+from security.fields import HISTORY_FIELDS
+from security.fields import HISTORY_LIMITS
 from security.fields import project_evaluation
 from security.provenance import stamp
 from security.resources import Capability
@@ -12,8 +15,6 @@ from security.resources import Resource
 from security.resources import ResourceKind
 from security.resources import SideEffect
 
-# 每个角色最多可见的历史轮数。报告需汇总本场全部回答。
-HISTORY_LIMITS = {"interviewer": 4, "supervisor": 1, "evaluator": 2, "reporter": None}
 # 演示版只提取固定技能，避免将任意简历文本作为指令传给模型。
 SKILL_LABELS = (
     "Python",
@@ -40,14 +41,19 @@ SKILL_LABELS = (
 EXPORT_FIELDS = ("resume_version", "report", "answers")
 
 
-def _history(state, _):
+def _history(state, limit):
     """按身份限制问答轮数并剔除评分。"""
     from security.policy import node  # 延迟导入，避免策略与业务声明循环引用
 
     actor = node.get()[1]["actor"]
-    limit = HISTORY_LIMITS[actor]
-    records = state["answers"][-limit:] if limit else state["answers"]
-    return [dict(question=row["question"], answer=row["answer"]) for row in records]
+    limit = (
+        HISTORY_LIMITS[actor] if limit is None else min(limit, HISTORY_LIMITS[actor])
+    )
+    records = state["answers"]
+    if actor in {"reporter", "evaluator"}:
+        # 开场介绍和候选人反问不交给评分模型，也不进入报告模型的评分依据。
+        records = [row for row in records if row.get("phase") not in phases.DIALOGUE]
+    return [{key: row[key] for key in HISTORY_FIELDS} for row in records[-limit:]]
 
 
 def _evaluations(state, fields):
@@ -55,7 +61,7 @@ def _evaluations(state, fields):
     return [
         project_evaluation(row["evaluation"], fields)
         for row in state["answers"]
-        if "evaluation" in row
+        if "evaluation" in row and row.get("phase") not in phases.DIALOGUE
     ]
 
 
@@ -94,7 +100,10 @@ def _save_answer(state, payload):
     # 答案文本源自外部用户输入：盖 external 标记，下游读取时可感知
     # "这段内容不可全信"（ASI06 记忆投毒的溯源防御）。
     # 评估/报告/计划均为内部 agent 产出，无标记即默认内部可信。
-    state["answers"].append(stamp(payload, trusted=False))
+    record = stamp(payload, trusted=False)
+    if "phase" in state:
+        record["phase"] = state["phase"]
+    state["answers"].append(record)
 
 
 def _save_evaluation(state, payload):

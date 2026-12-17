@@ -14,17 +14,24 @@ from contextvars import ContextVar
 import httpx
 from sqlalchemy import func
 
+from backend import phases
+from backend.schemas import note_content
 from database import store
 from security.catalog import CAPABILITIES
 from security.catalog import GRANTS
+from tools.registry import ADVANCE_PHASE
+from tools.registry import END_INTERVIEW
 from tools.registry import LEGACY_PLAN_READ
 from tools.registry import PLAN_STATE
+from tools.registry import RECORD_NOTE
 
 from . import scope_token
+from .fields import HISTORY
 from .fields import valid_fields
+from .fields import valid_history_grant
 
 # 策略版本，必须与 interview.rego 顶部的 version 一致；不一致时拒绝采信 PDP 响应。
-VERSION = "interview.v7"
+VERSION = "interview.v10"
 
 OPA_DEFAULT_PORT = 8791
 OPA_CONNECT_TIMEOUT = 0.4
@@ -143,6 +150,8 @@ def task_scopes(state):
     }
     if not state["setup"].get("use_resume", True):
         scopes.discard("resume.read")
+    if state["setup"].get("count", 0) < phases.MIN_TOPICS:
+        scopes.discard("phase.advance")
     return sorted(scopes)
 
 
@@ -177,6 +186,7 @@ def execution(state, event):
     )
     root = dict(
         user=original,
+        interview_id=state["id"],
         task_id=state["task_id"],
         event=event,
         version=version,
@@ -193,7 +203,7 @@ def execution(state, event):
 
 
 @contextmanager
-def acting(state, actor):
+def acting(state, actor, *, submitted_at=None):
     """绑定一个代理节点的执行上下文。
 
     委托权限只能收窄不能放大：子节点的 grants = 根授权 ∩ 该角色的工具 scope。
@@ -208,7 +218,9 @@ def acting(state, actor):
     )
     role_scopes = {CAPABILITIES[n].scope for n in GRANTS[actor]}
     delegated = sorted(set(root["grants"]) & role_scopes)
-    ctx = root | dict(actor=actor, parent=parent, grants=delegated)
+    ctx = root | dict(
+        actor=actor, parent=parent, grants=delegated, submitted_at=submitted_at
+    )
     token = node.set((state, ctx))
     try:
         yield ctx
@@ -283,7 +295,55 @@ def _is_bound(who, current, ctx, is_exporting, expected_version):
     )
 
 
-def authorize(state, actor, name, source):
+def _tool_facts(state: dict, current: dict, ctx: dict, name: str) -> dict:
+    """区分本轮执行阶段和入库阶段，只从可信图状态取值。"""
+    # 同一轮可以先推进，再提下一阶段的题。两次调用间尚未提交数据库。
+    phase = state.get("phase", "quick")
+    stored_phase = current.get("phase", "quick")
+    facts = dict(phase=phase, stored_phase=stored_phase)
+    if name not in {RECORD_NOTE, ADVANCE_PHASE, END_INTERVIEW}:
+        return facts
+    answers = state["answers"]
+    is_new_turn = len(answers) == ctx["turn"] + 1
+    latest_answer = answers[-1] if is_new_turn else {}
+    facts["answer_saved"] = (
+        is_new_turn
+        and latest_answer.get("phase", "quick") == stored_phase
+        and latest_answer.get("index") == current["index"]
+    )
+    facts["assessed"] = isinstance(latest_answer.get("evaluation"), dict)
+    if name == RECORD_NOTE:
+        facts["note_exists"] = any(
+            note["turn"] == len(answers) for note in state.get("notes", [])
+        )
+    if name == ADVANCE_PHASE and phase in phases.TIME_PERCENT:
+        if ctx.get("submitted_at") is not None:
+            facts.update(phases.phase_facts(state, ctx["submitted_at"]))
+    if name == END_INTERVIEW:
+        facts["report_ready"] = bool(state.get("report"))
+        facts["last_question"] = current["index"] == current["setup"]["count"] - 1
+    return facts
+
+
+def note_binding(state: dict, note: dict) -> str:
+    """将签名凭证限定在一场面试的一轮和一份笔记，令牌不携带正文。"""
+    return digest([state["id"], state["task_id"], len(state["answers"]), note])
+
+
+def _note_resource(state: dict, note: dict) -> dict:
+    """只向 OPA 提交笔记元数据和来源匹配结果。"""
+    answers = state["answers"]
+    evaluation = answers[-1].get("evaluation", {}) if answers else {}
+    evidence = evaluation.get("evidence", "")
+    return dict(
+        turn=len(answers),
+        topic=note["topic"],
+        length=len(note["content"]),
+        matches_evidence=note["content"] == note_content(evidence),
+    )
+
+
+def authorize(state, actor, name, source, note=None):
     """工具调用的授权主入口：组装五维策略输入，交给 PDP 决策。
 
     输入的全部字段都取自可信运行时（认证会话、注册表声明、数据库真身、
@@ -326,6 +386,8 @@ def authorize(state, actor, name, source):
     is_bound = _is_bound(who, current, ctx, is_exporting, expected_version)
 
     config = current["setup"]
+    # 开场与反问也要保存为真实对话轮次，原有每个主问题至多追问一次的上限不变。
+    extra_turns = phases.EXTRA_TURNS if current.get("phase") else 0
     blocked = disabled(workspace, actor)
     # 评分字段授权只对取分工具及 supervisor/interviewer 的节点校验生效。
     evaluation_access = name == "get_evaluations" or (
@@ -338,11 +400,12 @@ def authorize(state, actor, name, source):
         history_enabled="get_interview_history" not in blocked,
         followup=view_state.get("followup", False),
         turn=ctx["turn"],
-        max_turns=config["count"] * 2,
+        max_turns=config["count"] * 2 + extra_turns,
         deadline=current.get("deadline") or MAX_DEADLINE_MS,
         scheduled=config.get("scheduled_at") or 0,
         context_chars=sum(len(a["answer"]) for a in view_state["answers"]),
         failures=failures,
+        **_tool_facts(view_state, current, ctx, name),
     )
     resource = dict(
         type=resource_type,
@@ -368,7 +431,10 @@ def authorize(state, actor, name, source):
         original_user=ctx["user"],
         event=ctx["event"],
     )
-    # 最后组装出来的东西
+    if name == RECORD_NOTE:
+        chain["interview_id"] = ctx["interview_id"]
+        if note is not None:
+            resource["note"] = _note_resource(view_state, note)
     payload = dict(
         kind="node" if is_node_check else "tool",
         session={k: who[k] for k in SESSION_FIELDS},
@@ -385,7 +451,12 @@ def authorize(state, actor, name, source):
     if is_reserved and outcome["decision"] == "allow":
         outcome.update(decision="deny", reason="tool_disabled")
     # 字段授权只允许在已放行的决策上进一步收窄；非法字段清单直接改判拒绝。
-    if evaluation_access:
+    if name == HISTORY:
+        if outcome["decision"] == "allow" and not valid_history_grant(actor, outcome):
+            outcome.update(decision="deny", reason="invalid_field_grant")
+        if outcome["decision"] != "allow":
+            outcome.update(allowed_fields=[], history_limit=0)
+    elif evaluation_access:
         if outcome["decision"] == "allow" and not valid_fields(
             name, outcome.get("allowed_fields")
         ):
@@ -399,6 +470,11 @@ def authorize(state, actor, name, source):
     # 只有实际工具调用需要短期凭证，签发失败直接拒绝并记录原因。
     if not is_node_check and outcome["decision"] == "allow":
         try:
+            extra_claims = {}
+            if name == RECORD_NOTE:
+                if note is None:
+                    raise PermissionError("missing_note")
+                extra_claims["note_binding"] = note_binding(view_state, note)
             outcome["scope_token"] = scope_token.issue(
                 dict(
                     session=who["user"],
@@ -407,6 +483,7 @@ def authorize(state, actor, name, source):
                     scope=scope,
                     allowed_fields=outcome.get("allowed_fields"),
                     version=expected_version,
+                    **extra_claims,
                 )
             )
         except RuntimeError:

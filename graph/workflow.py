@@ -2,25 +2,32 @@
 
 拓扑：
     start  → planner → interviewer → END
-    answer → accept → evaluator → supervisor → {interviewer | reporter}
-    end    → reporter → END
+    answer → accept → evaluator → supervisor → {interviewer | reporter → finish}
+    end    → reporter → finish → END
 
 每个代理节点执行时都绑定 policy.acting 委托链，并落审计日志。
 """
 
 import time
 
-from langgraph.graph import END, START, StateGraph
+from langgraph.graph import END
+from langgraph.graph import START
+from langgraph.graph import StateGraph
 
 from agents.evaluator import evaluator
 from agents.interviewer import interviewer
 from agents.planner import planner
 from agents.reporter import reporter
 from agents.supervisor import supervisor
+from backend import phases
 from database.store import log
-from security.policy import acting, latest
-from security.views import merge, project
+from security.policy import acting
+from security.policy import latest
+from security.views import merge
+from security.views import project
 from tools.executor import invoke
+from tools.registry import ADVANCE_PHASE
+from tools.registry import END_INTERVIEW
 
 from .state import Flow
 
@@ -48,6 +55,17 @@ def build(checkpointer):
 
     graph.add_node("accept", accept)
 
+    async def finish(flow):
+        """报告已完成后，由会话服务经统一授权关闭面试。"""
+        state = flow["interview"]
+        with acting(state, "session_service"):
+            await invoke(state, "session_service", END_INTERVIEW)
+            if flow["event"] == "end":
+                phases.finish_early(state, flow["submitted_at"])
+        return {"interview": state}
+
+    graph.add_node("finish", finish)
+
     def wrap(name, fn):
         """把代理函数包装成图节点：绑定委托上下文、投影视图、落审计。"""
 
@@ -57,10 +75,26 @@ def build(checkpointer):
             status = "error"
             latest.set(None)
             try:
-                with acting(state, name):
+                with acting(state, name, submitted_at=flow["submitted_at"]):
                     view = project(state, name)  # 按角色裁剪可见字段
-                    route = await fn(view)
-                    merge(state, name, view)  # 只回写该节点可写的字段
+                    if name == "supervisor" and state.get("phase"):
+                        # 模型只建议是否追问，阶段、题号和下一节点由服务端计算。
+                        submitted_at = flow["submitted_at"]
+                        wants_followup = False
+                        if not phases.timed_out(state, submitted_at):
+                            wants_followup = await fn(view) == "followup"
+                        previous = phases.prepare_transition(
+                            state, wants_followup, submitted_at
+                        )
+                        route = "interviewer"
+                        if previous is not None:
+                            await invoke(state, name, ADVANCE_PHASE)
+                            route = phases.complete_transition(state, previous)
+                    else:
+                        route = await fn(view)
+                        merge(state, name, view)
+                        if name == "planner":
+                            phases.begin(state)
                 status = "ok"
                 return {"interview": state, "route": route or ""}
             finally:
@@ -80,12 +114,13 @@ def build(checkpointer):
     graph.add_edge("planner", "interviewer")
     graph.add_edge("accept", "evaluator")
     graph.add_edge("evaluator", "supervisor")
-    # 督导决定追问（回 interviewer）或结束（进 reporter）。
+    # 完整面试由状态机决定下一节点，快速演练沿用主控的路由。
     graph.add_conditional_edges(
         "supervisor",
         lambda f: f["route"],
         {"reporter": "reporter", "interviewer": "interviewer"},
     )
     graph.add_edge("interviewer", END)
-    graph.add_edge("reporter", END)
+    graph.add_edge("reporter", "finish")
+    graph.add_edge("finish", END)
     return graph.compile(checkpointer=checkpointer)

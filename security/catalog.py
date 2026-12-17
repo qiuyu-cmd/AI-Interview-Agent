@@ -5,7 +5,10 @@ from security.resources import Origin
 from security.resources import SCOPE_PATTERNS
 from security.resources import SideEffect
 from tools.registry import ACTORS
+from tools.registry import ADVANCE_PHASE
+from tools.registry import END_INTERVIEW
 from tools.registry import PLAN_STATE
+from tools.registry import RECORD_NOTE
 from tools.registry import REGISTRY
 from tools.registry import TOOLS
 
@@ -18,10 +21,10 @@ WORKFLOW = {
         "save_interview_plan",
     },
     "interviewer": {PLAN_STATE, "get_interview_history"},
-    "supervisor": {PLAN_STATE, "get_interview_history"},
-    "evaluator": {"get_interview_history", "save_evaluation"},
+    "supervisor": {ADVANCE_PHASE, PLAN_STATE, "get_interview_history"},
+    "evaluator": {RECORD_NOTE, "get_interview_history", "save_evaluation"},
     "reporter": {"get_interview_history", "get_evaluations", "generate_report"},
-    "session_service": {"save_answer", "export_report"},
+    "session_service": {END_INTERVIEW, "save_answer", "export_report"},
     "guardrail_observer": set(),
     "vision_observer": set(),
 }
@@ -65,6 +68,7 @@ def validate_catalog() -> None:
             spec.enabled
             and spec.side_effect is not SideEffect.LOCAL
             and not spec.contract
+            and not (name in REGISTRY and spec.contract == ())
         ):
             raise ValueError(f"{name} 缺少写入字段契约")
     for actor, names in GRANTS.items():

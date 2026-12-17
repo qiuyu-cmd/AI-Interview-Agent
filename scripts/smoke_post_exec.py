@@ -67,7 +67,7 @@ fake_policy = type(sys)("security.policy")
 
 
 def _fake_authorize(state, actor, name, source):
-    outcome = dict(decision="allow", reason="allowed", allowed_fields=[])
+    outcome = dict(decision="allow", reason="allowed", allowed_fields=["question", "answer"], history_limit=16)
     # 真实链路里 authorize 会签发 scope token；这里同步签发，让 smoke
     # 覆盖"工具自验 token"这一层。
     try:

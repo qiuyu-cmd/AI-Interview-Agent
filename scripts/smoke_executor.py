@@ -55,7 +55,7 @@ handler_calls = []
 
 def fake_handler(state, payload):
     handler_calls.append(payload)
-    return {"ok": True, "echo": payload}
+    return [{key: state["answers"][0]["evaluation"][key] for key in payload}]
 
 
 # 构造一个隔离的注册表副本，把 handler 换掉
@@ -130,7 +130,7 @@ import tools.executor as executor
 executor.policy = fake_policy
 executor.log = fake_store.log
 
-STATE = {"id": "smoke-1", "answers": [{"evaluation": {}}], "setup": {}}
+STATE = {"id": "smoke-1", "answers": [{"evaluation": {"accuracy": 80, "clarity": 83, "depth": 81, "evidence": "依据", "suggestion": "建议"}}], "setup": {}}
 CALL = dict(name="get_evaluations", args={}, id="call-1", type="tool_call")
 
 
@@ -140,10 +140,9 @@ async def main():
     # 1. 正常调用：dispatch 返回 JSON 字符串
     result = await executor.dispatch(STATE, "reporter", dict(CALL), "workflow")
     check("dispatch 返回 JSON 字符串", isinstance(result, str))
-    # get_evaluations 的 payload 会被字段收窄分支替换为字段列表，
-    # 因此 echo 是字段数组而非 None。
+    # 模拟真实评分投影，额外的调试字段也不能越过读取边界。
     parsed = json.loads(result)
-    check("返回内容是合法 JSON", parsed.get("ok") is True and isinstance(parsed.get("echo"), list))
+    check("返回内容是合法 JSON", parsed == [STATE["answers"][0]["evaluation"]])
     check("handler 被直接调用（无 ToolNode）", len(handler_calls) == 1)
 
     # 2. 双重授权：入口一次 + 执行前一次
@@ -204,7 +203,7 @@ async def main():
 
     # 8. invoke 返回解析后的对象
     result = await executor.invoke(STATE, "reporter", "get_evaluations")
-    check("invoke 返回 dict", isinstance(result, dict) and result.get("ok") is True)
+    check("invoke 返回授权记录", result == [STATE["answers"][0]["evaluation"]])
 
     # 9. available 过滤：写工具不出现
     full_grants = [s.scope for s in CAPABILITIES.values()]

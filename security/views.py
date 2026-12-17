@@ -5,7 +5,9 @@ from copy import deepcopy
 from tools.executor import readable_names
 
 from .fields import project_evaluation
+from .model_inputs import start_context
 from .policy import authorize
+from .policy import resolve
 
 # 各节点可见的 setup 字段白名单。
 VIEW_FIELDS = {
@@ -22,7 +24,7 @@ OUTPUT_FIELDS = {
     "interviewer": ("question", "status"),
     "supervisor": ("index", "followup"),
     "evaluator": (),
-    "reporter": ("status",),
+    "reporter": (),
 }
 
 
@@ -36,6 +38,8 @@ def project(state, actor):
         reads=reads,
         setup={k: deepcopy(config[k]) for k in VIEW_FIELDS[actor] if k in config},
     )
+    if actor in {"evaluator", "supervisor", "interviewer"} and "phase" in state:
+        view["phase"] = state["phase"]
     if actor == "planner":
         # 规划师只感知材料是否存在，不接触内容本身。
         view.update(
@@ -51,6 +55,8 @@ def project(state, actor):
             view["hint"] = allowed.get("followup", "")
         if actor == "interviewer" and not view["hint"]:
             view["followup"] = False  # 没有授权的建议时禁止追问
+    _, context = resolve(state, actor)
+    context["model_input"] = start_context(actor, view)
     return view
 
 

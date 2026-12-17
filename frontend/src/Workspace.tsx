@@ -21,6 +21,7 @@ import "./workspace.css";
 type Version = { id: string; version: number; filename: string };
 type Person = { id: string; name: string; versions: Version[] };
 type Task = {
+  phase?: { label: string; step: number };
   id: string;
   candidate_name: string;
   position: string;
@@ -34,6 +35,13 @@ type Task = {
   resume_version: number;
   score?: number;
 };
+const toolConditions: Record<string, string> = {
+  get_plan_state: "考察阶段和快速演练可查当前考点，不返回后续题目。",
+  record_note: "仅追加本轮评分依据，限 300 字，主题须与当前阶段一致。",
+  advance_phase: "只允许进入相邻阶段。考察阶段需覆盖达标、题目用尽或到时。",
+  end_interview: "正常收尾、主动结束或整场到时，均在生成报告后关闭场次。",
+};
+
 type Access = {
   enabled: boolean;
   model_agents: string[];
@@ -336,6 +344,7 @@ export function Workspace(p: Props) {
                 {t.position}
               </strong>
               <small>
+                {t.status === "active" && t.phase && `${t.phase.label} · `}
                 {t.total} 道主问题
                 {t.duration ? " · " + t.duration + " 分钟" : ""} ·{" "}
                 {t.mode === "local" ? "本地演练" : "在线模型"}
@@ -709,7 +718,7 @@ export function Workspace(p: Props) {
                 >
                   {[1, 2, 3, 4, 5, 6, 7, 8].map((x) => (
                     <option value={x} key={x}>
-                      {x} 题
+                      {x} 题 · {x < 3 ? "快速演练" : "六阶段面试"}
                     </option>
                   ))}
                 </select>
@@ -798,9 +807,12 @@ export function Workspace(p: Props) {
               </strong>
             </div>
             <small>
+              {cfg.count < 3
+                ? "快速演练只进行主问题和追问。"
+                : "六阶段面试另含开场和候选人提问，这两轮不计分。"}
               {cfg.mode === "live"
-                ? "在线模式可能向配置的模型服务发送简历、岗位和问答内容，请使用已获授权的数据。"
-                : "本地演练使用预设题库和评分逻辑，适合验证流程与权限。"}{" "}
+                ? "在线模式可能向配置的模型服务发送技能标签、岗位和问答内容，请使用已获授权的数据。"
+                : "本地演练使用示例问题和固定评分逻辑，适合验证流程与权限。"}{" "}
             </small>
             <div className="actions">
               <small>
@@ -830,7 +842,7 @@ export function Workspace(p: Props) {
             </small>
           </div>
           <p>
-            面试官模型只能查询当前考点与进度。预留工具尚未启用，不能通过开关开放。
+            面试官模型只能查询当前考点与进度。三项写入由固定流程执行，HR 只能调整只读权限。
           </p>
           {(["tools", "operations"] as const).map((group) => (
             <div key={group} data-access={group}>
@@ -847,6 +859,7 @@ export function Workspace(p: Props) {
                     <small>
                       {entry.scope} · {entry.resource_type} · {entry.side_effect}
                     </small>
+                    {group === "tools" && <small>{toolConditions[tool]}</small>}
                   </div>
                   <div>
                     {!entry.enabled && <small>预留 · 未启用</small>}

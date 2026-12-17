@@ -8,12 +8,13 @@ SCORE_DIMENSIONS = ("accuracy", "clarity", "depth")  # 参与加权平均的三�
 
 
 async def reporter(state):
+    """仅根据已评分的问答生成报告，未进入考察阶段时保留空分数。"""
     answers = await invoke(state, "reporter", "get_interview_history")
     ratings = await invoke(state, "reporter", "get_evaluations")
     if not ratings:
         # 无评分时不虚构报告，直接给出空结论。
         report = dict(
-            summary="本场未提交回答，没有足够内容进行评分。",
+            summary="本场没有可评分的作答，暂不生成评分。",
             strengths=[],
             improvements=[],
             score=None,
@@ -23,9 +24,7 @@ async def reporter(state):
         report = await generate(
             "面试报告撰写员",
             "为招聘人员用第三人称总结模拟面试，使用候选人指代作答者，所有结论都要能从问答找到依据，给出具体练习方法。不要虚构分数或录用结论。",
-            dict(
-                position=state["setup"]["position"], answers=answers, ratings=ratings
-            ),
+            dict(position=state["setup"]["position"], answers=answers, ratings=ratings),
             Report,
             actor="reporter",
             state=state,
@@ -44,4 +43,3 @@ async def reporter(state):
             score = round(sum(dimensions.values()) / len(SCORE_DIMENSIONS))
         report.update(score=score, dimensions=dimensions)
     await invoke(state, "reporter", "generate_report", report)
-    state["status"] = "done"

@@ -1,7 +1,6 @@
 """模型不可用时的确定性演练夹具，覆盖完整工作流图。"""
 
-# 跳过作答的占位文本；与 supervisor/practice 的判定保持一致。
-SKIPPED_ANSWER = "（跳过）"
+from backend import phases
 
 PLAN_TOPICS = (
     "请介绍一个和岗位相关的项目。你在其中负责什么？",
@@ -19,6 +18,8 @@ MAX_TOPICS = 8
 def fixture(name, data):
     """按 schema 名返回确定性的演练输出。"""
     if name == "Plan":
+        if data.get("考点顺序"):
+            return {"topics": phases.example_topics(data["题量"])}
         return {"topics": list(PLAN_TOPICS[:MAX_TOPICS])}
     if name == "Question":
         has_history = bool(data.get("history"))
@@ -30,7 +31,7 @@ def fixture(name, data):
         return {"decision": "followup"}
     if name == "Evaluation":
         text = data["history"][-1]["answer"]
-        is_skipped = text == SKIPPED_ANSWER
+        is_skipped = text == phases.SKIP
         has_digit = any(x.isdigit() for x in text)
         depth = 0 if is_skipped else (80 if has_digit else 50)
         evidence = "本地演练，未验证内容准确性。" + (

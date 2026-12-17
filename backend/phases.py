@@ -80,8 +80,10 @@ def topic_phases(count: int) -> list[Phase]:
 def example_topics(count: int) -> list[str]:
     """为本地演练及模型缺少的考点提供对应阶段的示例。"""
     layout = topic_phases(count)
-    return [EXAMPLES[phase][layout[:index].count(phase)]
-            for index, phase in enumerate(layout)]
+    return [
+        EXAMPLES[phase][layout[:index].count(phase)]
+        for index, phase in enumerate(layout)
+    ]
 
 
 def begin(state: dict) -> None:
@@ -114,7 +116,8 @@ def _coverage(state: dict) -> tuple[int, int]:
         return 0, 0
     # 同一考点的追问不能重复计数，跳过保留记录但不算已覆盖。
     answered = {
-        row["index"] for row in state["answers"]
+        row["index"]
+        for row in state["answers"]
         if row.get("phase") == phase and row["answer"] != SKIP
     }
     indices = _indices(state)
@@ -149,24 +152,57 @@ def progress(state: dict) -> dict:
     return result
 
 
-def _leave(state: dict, reason: str, now_ms: int) -> None:
+def _exit_record(state: dict, reason: str, now_ms: int) -> dict:
     phase = Phase(state["phase"])
     history = state["phase_history"]
-    if phase == Phase.CLOSING or len(history) != ORDER.index(phase):
+    expected = ORDER[: ORDER.index(phase)]
+    if phase == Phase.CLOSING or [item["name"] for item in history] != list(expected):
         raise ValueError("invalid_phase_order")
     start = state["phase_started_at"]
     previous = progress(state)
     previous.update(reason=reason, elapsed_ms=max(0, now_ms - start))
-    history.append(previous)
+    return previous
+
+
+def _reset_stage(state: dict, previous: dict) -> None:
+    state["phase_history"].append(previous)
     state["followup"] = False
     state["phase_started_at"] = None
 
 
-def advance(state: dict, wants_followup: bool, now_ms: int) -> str:
+def successor(phase: str) -> str:
+    """只从服务端顺序表选取相邻后继，终态没有后继。"""
+    current = Phase(phase)
+    if current == Phase.CLOSING:
+        raise PermissionError("already_closed")
+    return ORDER[ORDER.index(current) + 1].value
+
+
+def phase_facts(state: dict, submitted_at: int) -> dict:
+    """供策略判断阶段是否可结束，不向 OPA 传递面试正文和评分。"""
+    indices = set(_indices(state))
+    visited = {
+        row["index"] for row in state["answers"] if row.get("phase") == state["phase"]
+    }
+    covered, total = _coverage(state)
+    return dict(
+        next_phase=successor(state["phase"]),
+        phase_expired=timed_out(state, submitted_at),
+        covered=covered,
+        total=total,
+        exhausted=bool(indices) and indices == visited,
+    )
+
+
+def prepare_transition(state: dict, wants_followup: bool, now_ms: int) -> dict | None:
     """处理已保存的一轮回答，只允许留在当前阶段或进入唯一合法后继。"""
     phase = Phase(state["phase"])
     answer = state["answers"][-1]
-    if answer.get("phase") != phase or phase == Phase.CLOSING:
+    if (
+        phase == Phase.CLOSING
+        or answer.get("phase") != phase
+        or answer["followup"] != state["followup"]
+    ):
         raise ValueError("invalid_phase_answer")
     is_expired = timed_out(state, now_ms)
     reason = "timeout" if is_expired else "completed"
@@ -178,20 +214,28 @@ def advance(state: dict, wants_followup: bool, now_ms: int) -> str:
         can_followup = not state["followup"] and answer["answer"] != SKIP
         if not is_expired and wants_followup and can_followup:
             state["followup"] = True
-            return "interviewer"
+            return None
         if not is_expired and index < indices[-1]:
             state.update(index=index + 1, followup=False)
-            return "interviewer"
+            return None
         if not is_expired:
             covered, total = _coverage(state)
             reason = "covered" if covered == total else "exhausted"
-    _leave(state, reason, now_ms)
-    next_phase = ORDER[ORDER.index(phase) + 1]
-    state["phase"] = next_phase.value
+    return _exit_record(state, reason, now_ms)
+
+
+def complete_transition(state: dict, previous: dict) -> str:
+    """授权工具成功切换阶段之后，登记耗时并准备下个问题。"""
+    next_phase = Phase(state["phase"])
+    if next_phase != successor(previous["name"]):
+        raise PermissionError("invalid_phase_transition")
+    _reset_stage(state, previous)
     if next_phase in CORE:
         state["index"] = _indices(state)[0]
     if next_phase == Phase.CLOSING:
-        state["closing_message"] = _reply(answer["answer"], state["setup"])
+        state["closing_message"] = _reply(
+            state["answers"][-1]["answer"], state["setup"]
+        )
         return "reporter"
     return "interviewer"
 
@@ -201,7 +245,8 @@ def finish_early(state: dict, now_ms: int) -> None:
     if not state.get("phase"):
         return
     is_expired = now_ms >= state["deadline"]
-    _leave(state, "deadline" if is_expired else "manual_end", now_ms)
+    reason = "deadline" if is_expired else "manual_end"
+    _reset_stage(state, _exit_record(state, reason, now_ms))
     state["phase"] = Phase.CLOSING.value
     state["closing_message"] = THANKS
 
@@ -211,7 +256,7 @@ def _reply(question: str, setup: dict) -> str:
     question = question.strip().rstrip("。！.!？?")
     if question in {SKIP, "没有", "没有了", "没问题", "暂时没有", "没有问题"}:
         return THANKS
-    if "时长" in question or "多久" in question and "面试" in question:
+    if "时长" in question or ("多久" in question and "面试" in question):
         reply = f"本次面试安排了{setup['duration']}分钟。"
     elif "几道题" in question or "题量" in question:
         reply = f"本次面试共安排了{setup['count']}道主问题。"

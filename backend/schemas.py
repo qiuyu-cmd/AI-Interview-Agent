@@ -1,11 +1,39 @@
 """请求与模型输出的 Pydantic schema。所有输入禁止多余字段。"""
 
+import unicodedata
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel
+from pydantic import ConfigDict
+from pydantic import Field
+from pydantic import field_validator
 
 # 时间戳上限：2100-01-01，防止溢出。
 MAX_TIMESTAMP = 4_102_444_800_000
+MAX_NOTE_CHARS = 300  # 与评分依据和 OPA 的笔记正文上限一致。
+
+
+class NoteInput(BaseModel):
+    """评估工作流的笔记参数，场次、轮次和写入方式均由后端绑定。"""
+
+    model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
+    topic: Literal["experience", "skills", "behavioral", "quick"]
+    content: str = Field(min_length=1, max_length=MAX_NOTE_CHARS)
+
+    @field_validator("content")
+    @classmethod
+    def validate_content(cls, value: str) -> str:
+        """拒绝空白及隐藏控制字符，避免展示文本时出现方向覆盖等歧义。"""
+        if any(unicodedata.category(char) in {"Cc", "Cf", "Cs"} for char in value):
+            raise ValueError("invalid_note_character")
+        if not value.strip():
+            raise ValueError("empty_note")
+        return value.strip()
+
+
+def note_content(evidence: str) -> str:
+    """将模型返回的多行依据归一为单行，保留正文，不静默截断。"""
+    return " ".join(evidence.split())
 
 
 class Setup(BaseModel):
@@ -70,7 +98,7 @@ class Evaluation(BaseModel):
     accuracy: int = Field(ge=0, le=100)
     clarity: int = Field(ge=0, le=100)
     depth: int = Field(ge=0, le=100)
-    evidence: str = Field(min_length=1, max_length=300)
+    evidence: str = Field(min_length=1, max_length=MAX_NOTE_CHARS)
     suggestion: str = Field(min_length=1, max_length=400)
     followup: str = Field(default="", max_length=160)
 
