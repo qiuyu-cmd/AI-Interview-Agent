@@ -1,0 +1,24 @@
+*{box-sizing:border-box}body{margin:0;background:#f3f6fa;color:#112f4c;font:16px/1.6 "Microsoft YaHei",sans-serif}
+.wrap{max-width:1280px;margin:auto;padding:0 32px}header{background:#112f4c;color:white}
+.brand,.intro,.title,.meta,.brand b,#tabs,nav button{display:flex;align-items:center}
+.brand{height:68px;gap:24px}.brand b{gap:12px;font-size:21px}.brand span{border-left:1px solid #668199;padding-left:24px}
+svg{stroke:#7ce8d2;stroke-width:2;fill:none;width:31px}.brand small{margin-left:auto;color:#a9e9dc}
+h1,h2,h3,p{margin:0}p{color:#506580}h1{font-size:31px}h2{font-size:23px}h3{font-size:21px;margin:7px 0}
+small{font-size:14px;font-weight:600}button{font:inherit;cursor:pointer;border:none;color:inherit;background:none}
+button:focus-visible{outline:3px solid #e19b4b}button:disabled{cursor:wait}
+.intro,.title{justify-content:space-between;gap:12px}.intro{margin:26px 0 23px}strong{color:#2562a8}
+.grid{display:grid;grid-template-columns:246px minmax(0,1fr);align-items:start;gap:22px;margin-bottom:45px}
+nav,section{background:white;border:1px solid #dce5ed;border-radius:14px;box-shadow:0 3px 12px #26496505}
+nav{padding:20px 12px}nav h2{margin:0 12px 14px;font-size:17px}nav button{width:100%;gap:12px;padding:14px 12px;border-radius:8px;margin:4px 0;font-weight:600;text-align:left}
+nav span{font:15px Consolas,monospace;color:#7286a1}nav p{font-size:14px;padding:16px 10px 2px;border-top:1px solid #e1e9f0;margin-top:20px}
+nav button:hover{background:#f3f6fb}button[aria-pressed=true]{color:#0c59b9}nav button[aria-pressed=true]{background:#e8f2ff}
+nav i{margin-left:auto;font-style:normal;color:#007665}
+section{padding:24px 28px;min-width:0}.title small{color:#2160b1}.title h2{margin:3px 0 6px}#go{background:#125cbc;font-weight:bold;color:white;border-radius:8px;padding:12px 23px;white-space:nowrap}#go:hover{background:#0c4d9f}
+.outputs{display:grid;grid-template-columns:1fr 1fr;gap:15px;margin:21px 0 12px}
+article{border:1px solid #f2dacf;background:#fff8f4;color:#a33d22;padding:15px 20px;border-radius:10px}
+article+article{border-color:#bfe7df;background:#effbf8;color:#007463}article p,#hint{font-size:14px}
+.meta{color:#516982;min-height:34px;font-size:14px;overflow-wrap:anywhere}.meta.ok{color:#007463}.meta.error{color:#ad3217}
+#tabs{margin-top:13px;gap:23px;border-bottom:1px solid #dee6ef;flex-wrap:wrap}#tabs button{padding:10px 0;border-bottom:3px solid transparent;font-weight:600}#tabs button[aria-pressed=true]{border-color:#125cbc}
+#hint{margin:14px 0 11px}pre{margin:0;background:#102b46;color:#e5f1ff;padding:16px 20px;font:15px/1.65 Consolas,"Microsoft YaHei",monospace;border-radius:9px;white-space:pre-wrap;overflow-wrap:anywhere;max-height:420px;overflow:auto}
+@media(max-width:930px){.grid{grid-template-columns:1fr}#cases{display:flex;flex-wrap:wrap}nav button{width:auto}nav p,nav h2{display:none}nav{padding:7px}.wrap{padding:0 14px}.intro,.title{flex-wrap:wrap}}
+@media(max-width:620px){.brand small{display:none}section{padding:16px}.outputs{grid-template-columns:1fr}#tabs{gap:12px}h2{font-size:20px}#go{width:100%}}

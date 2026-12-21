@@ -18,6 +18,7 @@ import hmac
 import json
 import secrets
 import time
+from contextvars import ContextVar
 
 from backend.settings import get
 
@@ -25,6 +26,27 @@ from backend.settings import get
 _PROCESS_SECRET = secrets.token_hex(32)
 
 TOKEN_TTL_MS = 60_000  # 60 秒有效期：泄露的 token 也用不久
+
+
+# 运行时生成，避免把不受信任的模型调用 ID 当成凭证绑定依据。
+invocation_id = ContextVar("scope_invocation_id", default=None)
+
+
+def binding(state: dict, context: dict, source: str) -> dict:
+    """从当前可信执行上下文重建单次工具调用的绑定条件。"""
+    call_id = invocation_id.get()
+    if not call_id:
+        raise PermissionError("scope_token_unbound")
+    return dict(
+        session=context["user"],
+        version=context["version"],
+        interview_id=state["id"],
+        task_id=state["task_id"],
+        event=context["event"],
+        turn=context["turn"],
+        source=source,
+        invocation_id=call_id,
+    )
 
 
 def _secret() -> bytes:
@@ -45,9 +67,7 @@ def issue(claim: dict) -> str:
     now = int(time.time() * 1000)
     claim["issued_at"] = now
     claim["expires_at"] = now + TOKEN_TTL_MS
-    body = base64.urlsafe_b64encode(
-        json.dumps(claim, sort_keys=True).encode()
-    )
+    body = base64.urlsafe_b64encode(json.dumps(claim, sort_keys=True).encode())
     sig = hmac.new(_secret(), body, hashlib.sha256).digest()
     return f"{body.decode()}.{base64.urlsafe_b64encode(sig).decode()}"
 
@@ -67,11 +87,11 @@ def verify(token: str) -> dict | None:
     try:
         body, sig = token.split(".", 1)
         expected = hmac.new(secret, body.encode(), hashlib.sha256).digest()
-        if not hmac.compare_digest(
-            base64.urlsafe_b64decode(sig), expected
-        ):
+        if not hmac.compare_digest(base64.urlsafe_b64decode(sig), expected):
             return None  # 签名不符：伪造或篡改
         claim = json.loads(base64.urlsafe_b64decode(body))
+        if not isinstance(claim, dict) or type(claim.get("expires_at")) is not int:
+            return None
         if claim["expires_at"] <= int(time.time() * 1000):
             return None  # 过期
         return claim

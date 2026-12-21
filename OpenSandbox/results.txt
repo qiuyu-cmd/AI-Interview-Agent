@@ -1,0 +1,77 @@
+=== Quick Start ===
+2026-12-22T00:34:32+08:00 Quick Start
+Sandbox ID: 5181688e-e9dc-4e7b-ae35-ae48af8707e8
+Hello OpenSandbox!
+Read back /tmp/hello.sh:
+echo "Hello $1"
+echo "2 + 2 =" $((2 + 2))
+Hello OpenSandbox
+2 + 2 = 4
+exit_code =
+0
+Destroyed: 5181688e-e9dc-4e7b-ae35-ae48af8707e8
+PASS Quick Start
+
+=== SDK + isolation ===
+2026-12-22T00:35:02+08:00 SDK + isolation
+A Sandbox ID: 408064f4-8c9f-4017-8ca8-84d477090c22
+A $ uname -s && cat /etc/alpine-release
+Linux
+3.25.1  [exit=0]
+B Sandbox ID: 809b2b7a-f2ab-480d-9cc0-febde5235b7e
+B $ uname -s && cat /etc/alpine-release
+Linux
+3.25.1  [exit=0]
+PASS different sandbox IDs
+1. Initial state
+A $ test ! -e /tmp/osb-isolation.txt && echo ABSENT
+ABSENT  [exit=0]
+PASS A /tmp/osb-isolation.txt = ABSENT
+B $ test ! -e /tmp/osb-isolation.txt && echo ABSENT
+ABSENT  [exit=0]
+PASS B /tmp/osb-isolation.txt = ABSENT
+2. Only A writes
+A $ cat /tmp/osb-isolation.txt
+AAA  [exit=0]
+PASS A /tmp/osb-isolation.txt = AAA
+B $ test ! -e /tmp/osb-isolation.txt && echo ABSENT
+ABSENT  [exit=0]
+PASS B /tmp/osb-isolation.txt = ABSENT
+3. B writes at the identical path
+A $ cat /tmp/osb-isolation.txt
+AAA  [exit=0]
+PASS A /tmp/osb-isolation.txt = AAA
+B $ cat /tmp/osb-isolation.txt
+BBB  [exit=0]
+PASS B /tmp/osb-isolation.txt = BBB
+4. A overwrites its copy
+A $ cat /tmp/osb-isolation.txt
+CCC  [exit=0]
+PASS A /tmp/osb-isolation.txt = CCC
+B $ cat /tmp/osb-isolation.txt
+BBB  [exit=0]
+PASS B /tmp/osb-isolation.txt = BBB
+5. A removes its own test file
+A $ rm /tmp/osb-isolation.txt
+  [exit=0]
+A $ test ! -e /tmp/osb-isolation.txt && echo ABSENT
+ABSENT  [exit=0]
+PASS A /tmp/osb-isolation.txt = ABSENT
+B $ cat /tmp/osb-isolation.txt
+BBB  [exit=0]
+PASS B /tmp/osb-isolation.txt = BBB
+6. Destroy A, read B again
+Destroyed A: 408064f4-8c9f-4017-8ca8-84d477090c22
+B $ cat /tmp/osb-isolation.txt
+BBB  [exit=0]
+PASS B /tmp/osb-isolation.txt = BBB
+Destroyed B: 809b2b7a-f2ab-480d-9cc0-febde5235b7e
+PASS SDK commands and all 6 isolation checks
+
+=== Server log excerpts ===
+[32mINFO[0m:     2026-12-22 00:34:36+0800 [-] uvicorn.access: 127.0.0.1:60990 - "POST /v1/sandboxes HTTP/1.1" 202
+[32mINFO[0m:     2026-12-22 00:34:37+0800 [-] uvicorn.access: 127.0.0.1:60990 - "DELETE /v1/sandboxes/5181688e-e9dc-4e7b-ae35-ae48af8707e8 HTTP/1.1" 204
+[32mINFO[0m:     2026-12-22 00:35:04+0800 [-] uvicorn.access: 127.0.0.1:52877 - "POST /v1/sandboxes HTTP/1.1" 202
+[32mINFO[0m:     2026-12-22 00:35:07+0800 [-] uvicorn.access: 127.0.0.1:61861 - "POST /v1/sandboxes HTTP/1.1" 202
+[32mINFO[0m:     2026-12-22 00:35:11+0800 [-] uvicorn.access: 127.0.0.1:52877 - "DELETE /v1/sandboxes/408064f4-8c9f-4017-8ca8-84d477090c22 HTTP/1.1" 204
+[32mINFO[0m:     2026-12-22 00:35:12+0800 [-] uvicorn.access: 127.0.0.1:61861 - "DELETE /v1/sandboxes/809b2b7a-f2ab-480d-9cc0-febde5235b7e HTTP/1.1" 204

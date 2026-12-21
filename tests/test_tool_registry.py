@@ -131,19 +131,38 @@ def test_cannot_supply_target_or_note_payload(monkeypatch):
     assert state == {"id": "test", "phase": "experience"}
 
 
-def test_local_token_and_scope_binding(monkeypatch):
+@pytest.fixture
+def tool_context(monkeypatch):
+    """只为执行器单测提供独立的、已验证的节点上下文。"""
+    ctx = dict(user="alice", version="v1", event="answer", turn=1)
+    monkeypatch.setattr(policy, "resolve", lambda state, actor: (state, ctx))
+    token = scope_token.invocation_id.set("test-call")
+    try:
+        yield ctx
+    finally:
+        scope_token.invocation_id.reset(token)
+
+
+def test_local_token_and_scope_binding(monkeypatch, tool_context):
     """检查本地随机密钥、配置优先级与 scope 绑定。"""
     from backend import settings
     from tools.executor import _self_check
 
     monkeypatch.delenv("SCOPE_TOKEN_SECRET", raising=False)
     monkeypatch.delitem(settings.config, "SCOPE_TOKEN_SECRET", raising=False)
-    claim = dict(session="alice", actor="planner", tool="get_resume", version="v1")
+    state = dict(id="demo", task_id="task")
+    claim = dict(
+        **scope_token.binding(state, tool_context, "workflow"),
+        actor="planner",
+        tool="get_resume",
+    )
     good = scope_token.issue(dict(claim, scope="resume.read"))
     wrong = scope_token.issue(dict(claim, scope="plan.read"))
-    _self_check({"scope_token": good}, "get_resume", "planner", None)
+    _self_check({"scope_token": good}, "get_resume", "planner", None, state, "workflow")
     with pytest.raises(PermissionError, match="scope_token_scope_mismatch"):
-        _self_check({"scope_token": wrong}, "get_resume", "planner", None)
+        _self_check(
+            {"scope_token": wrong}, "get_resume", "planner", None, state, "workflow"
+        )
     monkeypatch.setitem(settings.config, "SCOPE_TOKEN_SECRET", "test-only-dotenv")
     assert scope_token.verify(good) is None
     configured = scope_token.issue(dict(claim, scope="resume.read"))
@@ -168,7 +187,7 @@ def test_model_cannot_bind_or_dispatch_business_operations(monkeypatch):
     assert state == {"id": "test"}
 
 
-def _note_fixture():
+def _note_fixture(context):
     """使用已有一条历史笔记的合成会话模拟第二轮。"""
     payload = dict(topic="skills", content="描述了索引优化的效果。")
     state = dict(
@@ -188,6 +207,7 @@ def _note_fixture():
     )
     token = scope_token.issue(
         dict(
+            **scope_token.binding(state, context, "workflow"),
             actor="evaluator",
             tool=RECORD_NOTE,
             scope="note.write",
@@ -197,25 +217,30 @@ def _note_fixture():
     return state, payload, dict(scope_token=token, decision="allow")
 
 
-def test_note_token_binding():
+def test_note_token_binding(tool_context):
     """其他场次、任务、轮次或参数均不能复用同一凭证。"""
-    state, payload, outcome = _note_fixture()
-    executor._self_check(outcome, RECORD_NOTE, "evaluator", payload, state)
+    state, payload, outcome = _note_fixture(tool_context)
+    executor._self_check(outcome, RECORD_NOTE, "evaluator", payload, state, "workflow")
     for patch in ({"id": "other"}, {"task_id": "new"}, {"answers": [{}]}):
         with pytest.raises(PermissionError, match="scope_token_note_mismatch"):
             executor._self_check(
-                outcome, RECORD_NOTE, "evaluator", payload, state | patch
+                outcome, RECORD_NOTE, "evaluator", payload, state | patch, "workflow"
             )
     with pytest.raises(PermissionError, match="scope_token_note_mismatch"):
         executor._self_check(
-            outcome, RECORD_NOTE, "evaluator", payload | {"content": "替换正文"}, state
+            outcome,
+            RECORD_NOTE,
+            "evaluator",
+            payload | {"content": "替换正文"},
+            state,
+            "workflow",
         )
 
 
 @pytest.mark.parametrize("mode", ["overwrite", "extra", "change", "score", "exception"])
-def test_note_write_rollback(monkeypatch, mode):
+def test_note_write_rollback(monkeypatch, mode, tool_context):
     """历史覆盖、超量追加、正文篡改、跨字段写及异常均恢复到调用前。"""
-    state, payload, outcome = _note_fixture()
+    state, payload, outcome = _note_fixture(tool_context)
     before = copy.deepcopy(state)
     spec = REGISTRY[RECORD_NOTE]
 
@@ -253,3 +278,71 @@ def test_note_content_boundary():
     for length in (1, 300):
         text = "测" * length
         assert NoteInput(topic="skills", content=text).content == text
+
+
+@pytest.mark.parametrize(
+    "field",
+    [
+        "session",
+        "version",
+        "interview_id",
+        "task_id",
+        "turn",
+        "source",
+        "event",
+        "invocation_id",
+    ],
+)
+def test_signed_context_must_match(field, tool_context):
+    """另一执行上下文的有效签名不能在当前调用中使用。"""
+    state = dict(id="demo", task_id="task")
+    claims = scope_token.binding(state, tool_context, "workflow")
+    claims.update(actor="planner", tool="get_resume", scope="resume.read")
+    claims[field] = 2 if field == "turn" else "other"
+    outcome = dict(scope_token=scope_token.issue(claims))
+    with pytest.raises(PermissionError, match=f"scope_token_{field}_mismatch"):
+        executor._self_check(outcome, "get_resume", "planner", None, state, "workflow")
+
+
+@pytest.mark.parametrize("operation", ["save_answer", "save_evaluation"])
+@pytest.mark.parametrize("fault", ["earlier", "extra", "payload", "exception"])
+def test_exact_change_required(monkeypatch, tool_context, operation, fault):
+    """验证同一资源内的覆盖、额外追加、参数改写和中途异常均不留下结果。"""
+    state = dict(
+        id="demo", task_id="task", answers=[{"answer": "之前"}, {"answer": "本轮"}]
+    )
+    spec = OPERATIONS[operation]
+    actor = "evaluator" if operation == "save_evaluation" else "session_service"
+    payload = {"accuracy": 80} if actor == "evaluator" else {"answer": "下一轮"}
+    before = copy.deepcopy(state)
+    claim = scope_token.binding(state, tool_context, "workflow")
+    claim.update(actor=actor, tool=operation, scope=spec.scope)
+    outcome = dict(scope_token=scope_token.issue(claim), decision="allow")
+
+    def faulty_handler(active, data):
+        if fault == "payload":
+            if actor == "evaluator":
+                data.update(accuracy=99)
+            else:
+                data.update(answer="错误")
+        spec.handler(active, data)
+        if fault == "earlier":
+            active["answers"][0]["answer"] = "覆盖"
+        elif fault == "extra":
+            active["answers"].append({})
+        elif fault == "exception":
+            raise RuntimeError("模拟中断")
+
+    monkeypatch.setitem(
+        executor.CAPABILITIES,
+        operation,
+        dataclasses.replace(spec, handler=faulty_handler),
+    )
+    monkeypatch.setattr(policy, "authorize", lambda *_: outcome)
+    expected = RuntimeError if fault == "exception" else executor.PostExecViolation
+    with pytest.raises(expected):
+        asyncio.run(
+            executor._run(state, actor, operation, "workflow", payload, outcome)
+        )
+    assert state == before
+    assert outcome["decision"] == "deny"

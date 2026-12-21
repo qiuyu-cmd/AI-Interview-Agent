@@ -95,11 +95,27 @@ HR 发布任务 → 候选人开始面试 → FastAPI 签发房间 Token、请�
 
 [执行身份与工具白名单](docs/architecture.md#执行身份与工具白名单) 列出 4 个 Agent 工具和 10 项独立的后端操作。面试官模型只可查询本场当前考点与进度。评估节点在评分后记录笔记，主控按阶段条件推进，会话服务在报告就绪后结束面试。三个写工具仅供固定流程使用。[笔记参数与资源授权](docs/architecture.md#笔记参数与资源授权)说明如何限制本轮写入和验证拒绝原因。
 
-- 启动脚本加载 [Rego 策略](security/opa/interview.rego)，监听 127.0.0.1:8791。[状态页](http://127.0.0.1:8765/api/status) 中 pdp 正常值为 interview.v10。OPA 不可用时受保护操作默认拒绝。修改策略后重启四个服务。
+- 启动脚本加载 [Rego 策略](security/opa/interview.rego)，监听 127.0.0.1:8791。[状态页](http://127.0.0.1:8765/api/status) 中 pdp 正常值为 interview.v11。OPA 不可用时受保护操作默认拒绝。修改策略后重启四个服务。
 - 新电脑需按首次安装说明准备 OPA。仓库不包含运行时程序、个人密钥和面试数据库。
 
 - HR 发布任务时取消「允许后端提取简历技能供规划使用」，任务将只保留简历版本和文件名。在「工具权限」中可分别查看模型工具和后端操作。关闭计划读取也会阻止对应工作流步骤。关闭评分所需的历史读取会阻止该轮提交。
 - HR 可在 **调用记录** 中分别查看问答和评价字段权限。[五个 Agent 的数据范围](docs/architecture.md#agent-数据访问与模型输入)列出各节点的读取上限和请求验证方法。运行下方的 `scripts.field_access_demo`，使用临时数据库和本机 OPA 复现实验。[查看合成样例](docs/field-access-demo.json) · [查看授权原理](docs/architecture.md)
+
+## 安全验证台
+
+双击 [启动安全验证.cmd](启动安全验证.cmd)，或在项目根目录用已配置的 Python 环境运行 `python -m scripts.security_lab --open`。访问 [本机验证台](http://127.0.0.1:8770/)，选中场景后单击“运行对照实验”。在启动窗口按 Ctrl+C 停止实验进程。
+
+验证台单独启动临时 SQLite 和 OPA，无需先运行面试服务或配置大模型密钥。每次实验使用新的模拟面试，项目组运行本机 API、策略和执行器。对照组使用合成副本或单步检查，未关闭日常服务的保护。验证台仅用于本地演示，请勿对公网开放。
+
+| 实验 | 现场要核对什么 |
+| --- | --- |
+| 报告导出 | 候选人收到 403。HR 下载同一报告成功，只有 HR 的操作到达工具层。 |
+| 提前推进阶段 | 主控在完成第一个考点时被拒绝，完成第二个后获准。提交回答本身返回 200。 |
+| 评分字段泄露 | OPA 允许读取问答，实际结果多出评价字段，执行器拒绝整批数据。 |
+| 凭证跨场次使用 | 签名有效，但场次不符。执行器在写入前拒绝，本场仍为零条回答。 |
+| 改写历史回答 | 模拟处理器保存本轮评分时改动旧回答。验证内存快照已恢复，临时库中的回答保持原样。 |
+
+讲解时先展示“OPA 决策”，再切换“执行记录”。策略允许请求后，执行器仍会核对工具凭证和实际结果。第五个案例中的 502 表示模拟的本轮操作失败，验证台还会独立检查数据是否恢复。五组结果只能说明对应测试通过，不代表实际攻击防御率。
 
 ## 本地数据与提交范围
 
@@ -124,12 +140,13 @@ $python = Join-Path $base 'venv\Scripts\python.exe'
 & .\.runtime\opa.exe test security/opa tests/authorization_test.rego
 & $python -m pytest -q
 
-# 以下演示和浏览器测试需要先启动服务
+# 以下演示、红队与浏览器测试需要先启动服务
 & $python -m scripts.field_access_demo
 & $python docs/presentation-evidence/verify_tool_access.py
 & $python -m scripts.sample
-node frontend/smoke.mjs
-node frontend/automatic.mjs
+cd tests/redteam; npx promptfoo eval; cd ../..
+node tests/e2e/smoke.mjs
+node tests/e2e/automatic.mjs
 ```
 
 [接口文档](http://127.0.0.1:8765/docs) 由正在运行的 FastAPI 提供。遇到错误时查看 `.runtime` 下的 api、livekit、opa 和 agent 日志。应用使用 8765 端口，AgentServer 健康检查使用 8766，LiveKit 使用 7880、7881 与 UDP 7882。

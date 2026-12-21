@@ -25,13 +25,14 @@ from tools.registry import LEGACY_PLAN_READ
 from tools.registry import PLAN_STATE
 from tools.registry import RECORD_NOTE
 
+from . import agent_identity
 from . import scope_token
 from .fields import HISTORY
 from .fields import valid_fields
 from .fields import valid_history_grant
 
 # 策略版本，必须与 interview.rego 顶部的 version 一致；不一致时拒绝采信 PDP 响应。
-VERSION = "interview.v10"
+VERSION = "interview.v11"
 
 OPA_DEFAULT_PORT = 8791
 OPA_CONNECT_TIMEOUT = 0.4
@@ -195,6 +196,20 @@ def execution(state, event):
         status=state["status"],
         actor="root",
     )
+    root["agent_token"] = agent_identity.issue(
+        dict(
+            agent="root",
+            parent="",
+            session=root["interview_id"],
+            user=original,
+            task=root["task_id"],
+            event=event,
+            version=version,
+            turn=root["turn"],
+            grants=grants,
+        ),
+        ttl_ms=agent_identity.ROOT_TTL_MS,
+    )
     token = node.set((state, root))
     try:
         yield root
@@ -221,6 +236,10 @@ def acting(state, actor, *, submitted_at=None):
     ctx = root | dict(
         actor=actor, parent=parent, grants=delegated, submitted_at=submitted_at
     )
+    ctx["agent_token"] = agent_identity.derive(
+        root["agent_token"], actor, parent=parent, grants=delegated
+    )
+    ctx["agent_claim"] = None
     token = node.set((state, ctx))
     try:
         yield ctx
@@ -247,6 +266,27 @@ def resolve(view, actor):
     is_state_match = active and view.get("id") == active[0]["id"]
     if not (is_actor_match and is_state_match):
         raise PermissionError("unbound_agent")
+    ctx = active[1]
+    claim = ctx.get("agent_claim")
+    if claim is None:
+        claim = agent_identity.verify(ctx.get("agent_token"))
+        expected_claim = dict(
+            agent=actor,
+            parent=ctx["parent"],
+            session=active[0]["id"],
+            user=ctx["user"],
+            task=ctx["task_id"],
+            version=ctx["version"],
+            turn=ctx["turn"],
+            grants=sorted(ctx["grants"]),
+        )
+        if claim is None or any(
+            claim.get(key) != value for key, value in expected_claim.items()
+        ):
+            raise PermissionError("agent_identity_denied")
+        if not agent_identity.consume(claim):
+            raise PermissionError("agent_identity_replayed")
+        ctx["agent_claim"] = claim
     return active
 
 
@@ -431,6 +471,11 @@ def authorize(state, actor, name, source, note=None):
         original_user=ctx["user"],
         event=ctx["event"],
     )
+    agent_claim = ctx.get("agent_claim") or {}
+    chain["agent_verified"] = agent_claim.get("agent") == actor
+    chain["agent_id"] = agent_claim.get("agent")
+    chain["agent_audience"] = agent_claim.get("aud")
+    chain["agent_grants"] = agent_claim.get("grants", [])
     if name == RECORD_NOTE:
         chain["interview_id"] = ctx["interview_id"]
         if note is not None:
@@ -477,12 +522,12 @@ def authorize(state, actor, name, source, note=None):
                 extra_claims["note_binding"] = note_binding(view_state, note)
             outcome["scope_token"] = scope_token.issue(
                 dict(
-                    session=who["user"],
+                    **scope_token.binding(view_state, ctx, source),
                     actor=actor,
                     tool=name,
                     scope=scope,
                     allowed_fields=outcome.get("allowed_fields"),
-                    version=expected_version,
+                    history_limit=outcome.get("history_limit"),
                     **extra_claims,
                 )
             )

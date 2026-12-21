@@ -1,9 +1,11 @@
 import { checkFollowup } from "./check-playback.mjs";
 import { assign } from "./assignment.mjs";
-import { chromium } from "playwright-core";
+const { chromium } = require("playwright-core");
 import path from "node:path";
 import assert from "node:assert/strict";
-const folder = path.resolve(import.meta.dirname, "../.runtime");
+import { createRequire } from "node:module";
+const require = createRequire(new URL("../../frontend/package.json", import.meta.url));
+const folder = path.resolve(import.meta.dirname, "../../.runtime");
 const browser = await chromium.launch({
   channel: "chrome",
   args: [

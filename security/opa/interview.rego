@@ -1,6 +1,6 @@
 package interview
 
-version := "interview.v10"
+version := "interview.v11"
 
 # Candidate initiates the task. Its internal agent grants are not user API rights.
 rights := {
@@ -207,8 +207,18 @@ valid_context if {
 	e.sequence <= (e.max_turns * 4) + 3
 }
 
+# Agent workload identity: PEP 已验签并绑定 actor/grants，PDP 再独立核对。
+valid_agent if {
+	c.agent_verified == true
+	c.agent_id == t.actor
+	c.agent_audience == "interview-agent"
+	is_array(c.agent_grants)
+	every g in c.grants { g in c.agent_grants }
+}
+
 valid_task if {
 	valid_context
+	valid_agent
 	input.kind == "node"
 	t.source == "runtime"
 	c.event != "export"
@@ -217,6 +227,7 @@ valid_task if {
 
 valid_task if {
 	valid_context
+	valid_agent
 	input.kind == "tool"
 	t.source in {"model", "workflow"}
 	permitted_operation
@@ -279,6 +290,11 @@ else := "tool_contract_mismatch" if {
 	input.kind == "tool"
 	tool_contracts[t.name]
 	not [t.scope, r.type, t.effect] == tool_contracts[t.name]
+}
+
+else := "agent_identity_denied" if {
+	input.kind in {"node", "tool"}
+	not valid_agent
 }
 
 else := "task_or_chain_denied" if not valid_task
@@ -386,6 +402,6 @@ allowed_fields := ["accuracy", "clarity", "depth", "evidence", "suggestion"] if 
 	t.scope == "evaluation.read"
 }
 
-default decision := {"decision": "deny", "reason": "invalid_request", "policy_version": "interview.v10"}
+default decision := {"decision": "deny", "reason": "invalid_request", "policy_version": "interview.v11"}
 
 decision := {"decision": verdict, "reason": reason, "policy_version": version, "allowed_fields": allowed_fields, "history_limit": history_limit}

@@ -1541,3 +1541,55 @@ def test_write_operation_cannot_return_private_state(monkeypatch):
         audit = client.get(url + "/traces").json()
         assert audit[0]["reason"] == "unexpected_write_result"
         assert "RESUME_ONLY" not in str(audit)
+
+
+def test_agent_workload_identity_binding():
+    """Agent 凭证伪造、跨 actor 挪用与重放都在 PEP 被拒绝。"""
+    from security import agent_identity
+
+    state = dict(
+        id="agent-identity-test",
+        trace_id="trace",
+        answers=[],
+        user_id="alice",
+        task_id="task",
+        status="active",
+        setup=dict(count=1),
+        grants=["interview.read"],
+    )
+    who = policy.principal.set(
+        dict(
+            user="alice",
+            role="candidate",
+            owner="alice",
+            workspace="workspace",
+            expires_at=int(time.time() * 1000) + 60_000,
+            permission="interview.take",
+        )
+    )
+    try:
+        with policy.execution(state, "answer"):
+            with policy.acting(state, "interviewer") as ctx:
+                ctx["agent_token"] = "forged.token"
+                with pytest.raises(PermissionError, match="agent_identity_denied"):
+                    policy.resolve(state, "interviewer")
+            with policy.acting(state, "evaluator") as other:
+                borrowed = other["agent_token"]
+            with policy.acting(state, "reporter") as ctx:
+                ctx["agent_token"] = borrowed
+                with pytest.raises(PermissionError, match="agent_identity_denied"):
+                    policy.resolve(state, "reporter")
+            with policy.acting(state, "interviewer") as first:
+                policy.resolve(state, "interviewer")
+                replayed = first["agent_token"]
+                original_parent = first["parent"]
+                original_grants = first["grants"]
+            with policy.acting(state, "interviewer") as second:
+                second["agent_token"] = replayed
+                second["parent"] = original_parent
+                second["grants"] = original_grants
+                with pytest.raises(PermissionError, match="agent_identity_replayed"):
+                    policy.resolve(state, "interviewer")
+        assert agent_identity.consume({"jti": "unused", "exp": 0})
+    finally:
+        policy.principal.reset(who)

@@ -29,6 +29,8 @@ from pydantic import BaseModel
 from pydantic import ConfigDict
 from pydantic import ValidationError
 
+from backend import phases
+from backend.operations import EXPORT_FIELDS
 from backend.schemas import NoteInput
 from database.store import log
 from security import policy
@@ -37,8 +39,11 @@ from security.catalog import CAPABILITIES
 from security.catalog import WORKFLOW
 from security.fields import HISTORY
 from security.model_inputs import check_read
+from security.provenance import stamp
 from security.resources import Origin
 from security.resources import SideEffect
+from tools.registry import ADVANCE_PHASE
+from tools.registry import END_INTERVIEW
 from tools.registry import RECORD_NOTE
 from tools.registry import REGISTRY
 from tools.registry import TOOLS
@@ -130,6 +135,64 @@ def _snapshot(state, spec):
     return segments, copy.deepcopy(parent)
 
 
+def _same_data(left, right):
+    """比较 JSON 数据，区分布尔值与数值，防止 True 与 1 被判为相等。"""
+    if type(left) is not type(right):
+        return False
+    if isinstance(left, dict):
+        return left.keys() == right.keys() and all(
+            _same_data(value, right[key]) for key, value in left.items()
+        )
+    if isinstance(left, list):
+        return len(left) == len(right) and all(
+            _same_data(a, b) for a, b in zip(left, right)
+        )
+    return left == right
+
+
+def _expected_update(snapshot, name, payload):
+    """用独立快照和原始参数计算每项操作唯一允许的状态变化。"""
+    if name == "save_answer":
+        row = stamp(payload, trusted=False)
+        if "phase" in snapshot:
+            row["phase"] = snapshot["phase"]
+        return snapshot | {"answers": snapshot["answers"] + [row]}
+    if name == "save_evaluation":
+        rows = snapshot["answers"]
+        if not rows or "evaluation" in rows[-1]:
+            return None
+        last = rows[-1] | {"evaluation": payload}
+        return snapshot | {"answers": rows[:-1] + [last]}
+    if name == RECORD_NOTE:
+        return snapshot | {
+            "notes": snapshot.get("notes", []) + [expected_note(snapshot)]
+        }
+    if name == ADVANCE_PHASE:
+        return snapshot | {"phase": phases.successor(snapshot["phase"])}
+    if name == END_INTERVIEW:
+        return snapshot | {"status": "done"}
+    if name == "save_interview_plan":
+        return snapshot | {"plan": payload["topics"]}
+    if name == "generate_report":
+        return snapshot | {"report": payload}
+    if name == "export_report":
+        return snapshot
+    return None
+
+
+def _valid_export(snapshot, result):
+    """只允许导出本次授权版本的指定字段，拒绝重复键或额外正文。"""
+    expected = dict(
+        task_id=snapshot.get("task_id"),
+        candidate_id=snapshot.get("user_id"),
+        candidate_name=snapshot.get("candidate_name"),
+        position=snapshot["setup"]["position"],
+        **{key: snapshot.get(key) for key in EXPORT_FIELDS},
+        weights=snapshot["setup"].get("weights"),
+    )
+    return result == json.dumps(expected, ensure_ascii=False, indent=2)
+
+
 def verify(before, after, name, payload):
     """POST-EXEC 通用核对：子树范围 + 字段契约，返回违规描述集合。
 
@@ -152,15 +215,13 @@ def verify(before, after, name, payload):
     # 2. 子树核对。
     if spec.side_effect is SideEffect.NONE:
         # 只读工具：整个 state 都不许变。
-        if _dirty_paths(before[1], after):
+        if not _same_data(before[1], after):
             violations.add(("scope", ()))
         return violations
     _, snapshot = before
-    if name == RECORD_NOTE:
-        # 只检查 notes 子树还不足以发现历史覆盖、额外追加或插入未授权字段。
-        expected = snapshot.get("notes", []) + [expected_note(snapshot)]
-        if after.get("notes") != expected:
-            violations.add(("append", ("notes",)))
+    expected = _expected_update(snapshot, name, payload)
+    if expected is None or not _same_data(expected, after):
+        violations.add(("delta", segments))
     if not segments:
         # 会话级声明：授权范围就是整个 state，任何变化都是正常效果。
         return violations
@@ -199,7 +260,7 @@ class PostExecViolation(Exception):
     """POST-EXEC 核对发现副作用越界：状态已回滚，本次调用视为失败。"""
 
 
-def _self_check(outcome, name, actor, payload, state=None):
+def _self_check(outcome, name, actor, payload, state, source):
     """工具侧自验 scope token：不信任上游转述，只信任验签后的凭证。
 
     Confused Deputy 防御的第二层：PEP 已经集中授权过，工具仍要用
@@ -221,6 +282,20 @@ def _self_check(outcome, name, actor, payload, state=None):
             state, payload
         ):
             raise PermissionError("scope_token_note_mismatch")
+    _, context = policy.resolve(state, actor)
+    for key, expected in scope_token.binding(state, context, source).items():
+        if type(claim.get(key)) is not type(expected) or claim[key] != expected:
+            raise PermissionError(f"scope_token_{key}_mismatch")
+    if name == "get_evaluations":
+        fields = claim.get("allowed_fields")
+        if not isinstance(fields, list) or not set(payload) <= set(fields):
+            raise PermissionError("scope_token_fields_mismatch")
+    if name == HISTORY:
+        limit = claim.get("history_limit")
+        if type(limit) is not int or not 0 < payload <= limit:
+            raise PermissionError("scope_token_history_mismatch")
+        if claim.get("allowed_fields") != outcome.get("allowed_fields"):
+            raise PermissionError("scope_token_fields_mismatch")
     if isinstance(payload, dict) and claim.get("allowed_fields") is not None:
         extra = set(payload) - set(claim["allowed_fields"])
         if extra:
@@ -268,6 +343,7 @@ def _rollback(state, segments, snapshot):
     if snapshot is None:
         return
     if not segments:
+        state.clear()
         state.update(snapshot)
         return
     parent = _node(state, segments[:-1]) if segments[:-1] else state
@@ -350,17 +426,21 @@ async def _run(state, actor, name, source, payload, outcome):
             f for f in current["allowed_fields"] if f in outcome["allowed_fields"]
         ]
         outcome["allowed_fields"] = payload
-    _self_check(outcome, name, actor, payload, state)
+    _self_check(outcome, name, actor, payload, state, source)
     before = _snapshot(state, CAPABILITIES[name])
     try:
-        result = CAPABILITIES[name].handler(state, payload)
-    except Exception:
-        # 笔记处理器即使写到一半抛错，也不能保留部分修改。
-        if name == RECORD_NOTE:
-            _rollback(state, *before)
-            outcome.update(decision="deny", reason="note_write_failed")
+        # 处理器只能拿到副本，避免篡改用于核对的原始参数。
+        result = CAPABILITIES[name].handler(state, copy.deepcopy(payload))
+        enforce(before, state, name, payload, outcome)
+        if name == "export_report" and not _valid_export(before[1], result):
+            raise PermissionError("invalid_export_result")
+    except PostExecViolation:
         raise
-    enforce(before, state, name, payload, outcome)
+    except Exception:
+        _rollback(state, *before)
+        reason = "note_write_failed" if name == RECORD_NOTE else "operation_failed"
+        outcome.update(decision="deny", reason=reason)
+        raise
     if CAPABILITIES[name].side_effect is SideEffect.NONE:
         active = policy.node.get()
         context = active[1].get("model_input") if active else None
@@ -378,6 +458,7 @@ async def dispatch(state, actor, call, source, payload=None):
     name = call["name"]
     status = "error"
     outcome = {}
+    invocation = scope_token.invocation_id.set(uuid.uuid4().hex)
     decision_token = policy.latest.set(None)
     try:
         # 入口契约：参数必须为空且调用必须带 id，其余一律拒绝。
@@ -414,6 +495,7 @@ async def dispatch(state, actor, call, source, payload=None):
             outcome.update(
                 policy.latest.get() or dict(decision="deny", reason="invalid_call")
             )
+        scope_token.invocation_id.reset(invocation)
         policy.latest.reset(decision_token)
         # 参数校验可能在视图解析前就失败，审计仍绑定真实场次，不能采信自报 ID。
         active = policy.node.get()

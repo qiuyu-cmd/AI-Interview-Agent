@@ -1,6 +1,25 @@
 package interview_test
 
-import data.interview.decision
+import data.interview.decision as raw_decision
+
+# 运行时 PEP 会验签 Agent 凭证并注入这些事实；单测统一补齐以聚焦策略本身。
+with_agent_identity := object.union(
+	input,
+	{"chain": object.union(
+		object.union(
+			{
+				"agent_verified": object.get(object.get(input, "chain", {}), "agent_verified", true),
+				"agent_audience": object.get(object.get(input, "chain", {}), "agent_audience", "interview-agent")
+			},
+			{"agent_id": object.get(object.get(input, "chain", {}), "actor", "")}
+		),
+		{"agent_grants": object.get(object.get(input, "chain", {}), "grants", [])}
+	)}
+)
+
+decision := result if {
+	result := raw_decision with input as with_agent_identity
+}
 
 sample := {
 	"kind": "tool",
@@ -36,6 +55,11 @@ test_expired_jwt if {
 test_missing_context if {
 	r := decision with input as sample with input.environment as {}
 	r.decision == "deny"
+}
+
+test_agent_identity_denied if {
+	r := decision with input as sample with input.chain.agent_verified as false
+	r.reason == "agent_identity_denied"
 }
 
 test_unknown_actor if {
