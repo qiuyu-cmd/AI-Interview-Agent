@@ -13,15 +13,16 @@ from sqlalchemy import func, select, text
 from sqlalchemy.orm import Session
 
 from database.store import Person, Resume, engine
+from sandbox import pdf
+from sandbox.lifecycle import TaskTimeout
 
 from . import auth
 from .schemas import Setup
 
 # 简历上传与解析的限制。
-MAX_UPLOAD_BYTES = 5 * 1024 * 1024  # 上传体积上限 5 MB
+MAX_UPLOAD_BYTES = pdf.MAX_BYTES  # 上传体积上限 5 MB
 MAX_DOCX_BYTES = 8 * 1024 * 1024  # docx 解压后 document.xml 上限
-MAX_PDF_PAGES = 20  # PDF 页数上限
-MAX_CONTENT_CHARS = 20_000  # 提取文本长度上限
+MAX_CONTENT_CHARS = pdf.MAX_CHARS  # 提取文本长度上限
 ALLOWED_EXTENSIONS = {".pdf", ".docx", ".txt"}
 
 DOCX_NAMESPACE = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
@@ -118,13 +119,10 @@ def extract(raw, suffix):
             "".join(t.text or "" for t in p.iter(DOCX_NAMESPACE + "t"))
             for p in root.iter(DOCX_NAMESPACE + "p")
         )
+    elif suffix == ".pdf":
+        return pdf.extract_pdf(raw)
     else:
-        from pypdf import PdfReader
-
-        pdf = PdfReader(io.BytesIO(raw))
-        if pdf.is_encrypted or len(pdf.pages) > MAX_PDF_PAGES:
-            raise ValueError("encrypted or too many pages")
-        content = "\n".join(page.extract_text() or "" for page in pdf.pages)
+        raise ValueError("unsupported extension")
     return content.replace("\x00", "").strip()
 
 
@@ -141,6 +139,14 @@ async def preview(request: Request, filename: str):
         data.extend(chunk)
     try:
         content = await run_in_threadpool(extract, bytes(data), ext)
+    except pdf.InvalidPdf as error:
+        raise HTTPException(422, str(error)) from None
+    except TaskTimeout:
+        raise HTTPException(504, "PDF 解析超时，请简化文件或粘贴文本。") from None
+    except pdf.PdfUnavailable:
+        raise HTTPException(
+            503, "PDF 沙箱繁忙或不可用，请确认 Docker Desktop 已启动，稍后重试。"
+        ) from None
     except Exception:
         raise HTTPException(
             422, "无法解析，请使用未加密且不超过 20 页的 PDF、DOCX 或粘贴文本。"

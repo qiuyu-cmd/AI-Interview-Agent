@@ -6,7 +6,7 @@
 
 ## 首次安装
 
-已有可运行环境的用户可直接跳到[两分钟体验](#两分钟体验)。新电脑需要 Windows x64、PowerShell、[uv](https://docs.astral.sh/uv/)、[Node.js](https://nodejs.org/) 和 npm。语音播报需要 Windows 中文语音包。无需 Docker。
+已有可运行环境的用户可直接跳到[两分钟体验](#两分钟体验)。新电脑需要 Windows x64、PowerShell、[uv](https://docs.astral.sh/uv/)、[Node.js](https://nodejs.org/) 和 npm。语音播报需要 Windows 中文语音包。仅 PDF 简历解析需要 Docker Desktop（Linux 引擎）、本机 OpenSandbox 服务环境和专用镜像。详见 [PDF 沙箱运行说明](sandbox/README.md)。TXT、DOCX 和粘贴文本仍可直接使用。
 
 1. 在项目根目录打开 PowerShell，准备运行目录。脚本默认使用 `E:\AI-Interview-Agent-runtime`。没有 E 盘时，可用以下命令为当前终端指定其他目录。
 

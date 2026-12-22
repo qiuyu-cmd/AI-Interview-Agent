@@ -41,28 +41,9 @@
 
 ## 在本机复现
 
-保留原工作目录，启动 Docker Desktop。打开两个 PowerShell 窗口，都在本报告所在的 outputs 文件夹执行。配置和虚拟环境在同级 work 目录，配置含本机访问密钥，请勿随报告分享。
+启动 Docker Desktop，等 Linux 引擎就绪。双击本目录的 `运行实验.cmd`，按提示输入 `3` 并回车（直接回车也默认依次运行两个实验）。脚本会自动启动本机 OpenSandbox 服务，依次运行 `quickstart.py` 和 `isolation.py`，结束后关闭服务。看到两项实验末尾都输出 `PASS` 即通过。重跑会创建新的实例编号。
 
-窗口一启动服务，等待出现 Application startup complete。
-
-```powershell
-Set-Location ..
-$env:PYTHONUTF8 = '1'
-.\work\venv\Scripts\opensandbox-server.exe --config work/local.toml
-```
-
-窗口二运行示例与隔离实验。重跑会创建新的实例编号。
-
-```powershell
-$env:PYTHONUTF8 = '1'
-$env:OPEN_SANDBOX_DOMAIN = '127.0.0.1:18481'
-$env:OPEN_SANDBOX_API_KEY = ([regex]::Match((Get-Content ..\work\local.toml -Raw),'(?m)^api_key = "([^"]+)"')).Groups[1].Value
-$env:NO_PROXY = 'localhost,127.0.0.1'
-..\work\venv\Scripts\python.exe quickstart.py
-..\work\venv\Scripts\python.exe isolation.py
-```
-
-确认两次输出末尾均有 PASS 后，在窗口一按 Ctrl+C 停止服务。若只拿到压缩包，请按官方快速入门准备 Docker、SDK 和服务端，设置对应的 OPEN_SANDBOX_DOMAIN 和 OPEN_SANDBOX_API_KEY 后运行两个 Python 文件。
+脚本依赖的本机 Python 虚拟环境、服务配置 `local.toml` 和启动器位于 `%USERPROFILE%\Documents\Codex\2026-12-21\new-chat\work`，其中配置含本机访问密钥，请勿随报告分享。若只拿到压缩包或在其他机器复现，请按官方快速入门准备 Docker、SDK 和服务端，设置对应的 `OPEN_SANDBOX_DOMAIN` 和 `OPEN_SANDBOX_API_KEY` 后分别运行 `python quickstart.py` 和 `python isolation.py`。
 
 ## 参考资料
 

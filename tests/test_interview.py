@@ -1,6 +1,7 @@
 """面试工作流、权限及会话隔离的集成测试。"""
 
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
 import dataclasses
 import functools
 import json
@@ -23,6 +24,7 @@ from backend import tools
 from agents import evaluator as evaluator_module
 from agents import interviewer as interviewer_module
 from graph import workflow
+from sandbox import pdf
 from security import policy
 from tools import executor
 from tools.registry import RECORD_NOTE
@@ -352,6 +354,60 @@ def test_files():
         assert c.post(url + "docx", content=doc.getvalue()).json()["content"] == "demo"
         assert c.post(url + "pdf", content=b"invalid").status_code == 422
         assert c.post(url + "doc", content=b"file").status_code == 415
+
+
+def test_pdf_sandbox_failure(monkeypatch, tmp_path):
+    """在原有 HR 接口验证权限、服务故障及超时响应。"""
+    monkeypatch.setenv("INTERVIEW_SANDBOX_HOME", str(tmp_path))
+    url = "/api/hr/extract?filename=cv.pdf"
+
+    def timeout(raw):
+        raise pdf.TaskTimeout
+
+    with TestClient(app) as client:
+        switch(client, "alice")
+        assert client.post(url, content=b"%PDF-1.7").status_code == 403
+        switch(client, "hr")
+        assert client.post(url, content=b"%PDF-1.7").status_code == 503
+        monkeypatch.setattr(pdf, "extract_pdf", timeout)
+        assert client.post(url, content=b"%PDF-1.7").status_code == 504
+        assert client.post(url + ".txt", content=b"demo").json() == {"content": "demo"}
+
+
+@pytest.mark.skipif(
+    os.getenv("INTERVIEW_PDF_LIVE") != "1", reason="需要本机 OpenSandbox 和 Docker"
+)
+def test_pdf_sandbox_live():
+    """两份合成简历并发上传，使用真实 OPA、OpenSandbox 和解析镜像。"""
+    url = "/api/hr/extract?filename=resume.pdf"
+    samples = Path(__file__).parent / "sandbox"
+    with TestClient(app) as client:
+        switch(client, "hr")
+
+        def upload(name):
+            data = (samples / name).read_bytes()
+            response = client.post(url, content=data)
+            assert response.status_code == 200, response.status_code
+            return response.json()["content"]
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            first, second = pool.map(upload, ("english.pdf", "chinese.pdf"))
+        # 核对页首、两段项目、技能与页尾，防止空白、截断或并发串读。
+        english_fields = (
+            "Maya Chen", "Python Backend Engineer", "Cedar Quay Logistics",
+            "Reliable shipment events", "Warehouse search cache",
+            "RabbitMQ", "Harbor Ridge University",
+        )
+        chinese_fields = (
+            "林知遥", "数据分析师", "栖禾零售科技", "新会员首月复购实验",
+            "门店库存预警看板", "Power BI", "明川大学",
+        )
+        for field in english_fields:
+            assert field in first and field not in second
+        for field in chinese_fields:
+            assert field in second and field not in first
+        assert len(first) > 1200 and len(second) > 600
+        assert client.post(url, content=b"%PDF-invalid").status_code == 422
 
 
 def test_bad_jwt():

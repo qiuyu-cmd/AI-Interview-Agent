@@ -1,0 +1,14 @@
+{
+  "control": {
+    "chars": 805,
+    "marker": "opened",
+    "socket": "created",
+    "address_space": "reserved"
+  },
+  "protected": {
+    "chars": 805,
+    "marker": "EPERM",
+    "socket": "EPERM",
+    "address_space": "ENOMEM"
+  }
+}

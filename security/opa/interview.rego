@@ -1,3 +1,7 @@
+# 面试权限策略本体（OPA/Rego PDP）。
+# 校验 API 会话权限、节点执行、工具调用、委托链、Agent 身份、阶段/时间约束，
+# 并返回字段级授权（allowed_fields / history_limit）。
+# 版本号必须与 security/policy.py 的 VERSION 保持一致。
 package interview
 
 version := "interview.v11"

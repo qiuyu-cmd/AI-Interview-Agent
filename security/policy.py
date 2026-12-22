@@ -480,6 +480,8 @@ def authorize(state, actor, name, source, note=None):
         chain["interview_id"] = ctx["interview_id"]
         if note is not None:
             resource["note"] = _note_resource(view_state, note)
+
+    # 组装     
     payload = dict(
         kind="node" if is_node_check else "tool",
         session={k: who[k] for k in SESSION_FIELDS},

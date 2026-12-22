@@ -14,5 +14,5 @@ pytest
 pyjwt
 langgraph-checkpoint-sqlite
 webrtcvad-wheels
-pypdf
+opensandbox==1.3.1
 defusedxml
