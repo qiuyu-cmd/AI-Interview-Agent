@@ -21,7 +21,7 @@ from backend import phases
 from backend import recruiting
 from backend import rooms
 from backend import service
-from backend.operations import OPERATIONS
+from backend import operations
 from backend.schemas import Setup
 from backend.schemas import Submit
 from backend.settings import KEY
@@ -31,10 +31,10 @@ from backend.settings import config
 from database import store
 from security import policy
 from security.policy import disabled
-from security.catalog import CAPABILITIES
+from security.catalog import PERMISSIONS
 from security.catalog import GRANTS
 from security.resources import SideEffect
-from tools.executor import invoke
+from security.interview.permissions import BUSINESS_RULES
 from tools.registry import LEGACY_PLAN_READ
 from tools.registry import PLAN_STATE
 from tools.registry import REGISTRY
@@ -182,7 +182,7 @@ def health(request: Request):
         default_mode=config.get("INTERVIEW_MODE", "live") if KEY else "local",
     )
     status["tools"] = _access_entries(REGISTRY, blocked) if is_hr else {}
-    status["operations"] = _access_entries(OPERATIONS, blocked) if is_hr else {}
+    status["operations"] = _access_entries(BUSINESS_RULES, blocked) if is_hr else {}
     return status
 
 
@@ -198,7 +198,7 @@ class Access(BaseModel):
 @app.post("/api/hr/access", dependencies=[Depends(recruiting.hr)])
 def access(body: Access, request: Request):
     """HR 只能调整已分配的只读工具和内部读取权限。"""
-    spec = CAPABILITIES.get(body.tool)
+    spec = PERMISSIONS.get(body.tool)
     is_readonly_tool = (
         spec is not None and spec.enabled and spec.side_effect is SideEffect.NONE
     )
@@ -364,8 +364,8 @@ def traces(sid: str, request: Request):
         row
         | {
             "scope": (
-                CAPABILITIES[row["operation"]].scope
-                if row["operation"] in CAPABILITIES
+                PERMISSIONS[row["operation"]].scope
+                if row["operation"] in PERMISSIONS
                 else None
             ),
             "session_id": sid,
@@ -407,7 +407,7 @@ async def download(sid: str, request: Request):
         with policy.execution(export_state, "export"), policy.acting(
             export_state, "session_service"
         ):
-            data = await invoke(export_state, "session_service", "export_report")
+            data = operations.export_report(export_state)
     except PermissionError as exc:
         if str(exc) == "pdp_unavailable":
             raise HTTPException(503, "授权服务不可用") from exc

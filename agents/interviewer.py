@@ -1,5 +1,6 @@
 """面试官代理：按当前考点生成一个具体的中文面试问题。"""
 
+from backend import operations
 from backend import phases
 from backend.model import generate
 from backend.schemas import Question
@@ -19,7 +20,7 @@ async def interviewer(state):
     config = state["setup"]
     progress = await invoke(state, "interviewer", PLAN_STATE)
     history = (
-        await invoke(state, "interviewer", "get_interview_history")
+        operations.get_interview_history(state, "interviewer")
         if "get_interview_history" in state["reads"]
         else []
     )

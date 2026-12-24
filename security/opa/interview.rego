@@ -4,7 +4,7 @@
 # 版本号必须与 security/policy.py 的 VERSION 保持一致。
 package interview
 
-version := "interview.v11"
+version := "interview.v12"
 
 # Candidate initiates the task. Its internal agent grants are not user API rights.
 rights := {
@@ -13,15 +13,32 @@ rights := {
 }
 
 # 模型工具白名单与业务操作分开，不能用工作流权限替模型发起调用。
-model_tools := {"interviewer": {"get_plan_state"}}
+model_tools := {
+	"interviewer": {"get_plan_state"},
+	"evaluator": {"record_note"},
+	"supervisor": {"advance_phase"},
+	"session_service": {"end_interview"},
+}
 
 workflow := {
+	"planner": set(),
+	"interviewer": {"get_plan_state"},
+	"evaluator": {"record_note"},
+	"supervisor": {"advance_phase", "get_plan_state"},
+	"reporter": set(),
+	"session_service": {"end_interview"},
+	"guardrail_observer": set(),
+	"vision_observer": set(),
+}
+
+# 后端函数沿用工作流身份与授权协议，不进入工具白名单。
+business_access := {
 	"planner": {"get_candidate_profile", "get_resume", "get_job_description", "save_interview_plan"},
-	"interviewer": {"get_plan_state", "get_interview_history"},
-	"evaluator": {"record_note", "get_interview_history", "save_evaluation"},
-	"supervisor": {"advance_phase", "get_plan_state", "get_interview_history"},
+	"interviewer": {"get_interview_history"},
+	"evaluator": {"get_interview_history", "save_evaluation"},
+	"supervisor": {"get_interview_history"},
 	"reporter": {"get_interview_history", "get_evaluations", "generate_report"},
-	"session_service": {"end_interview", "save_answer", "export_report"},
+	"session_service": {"save_answer", "export_report"},
 	"guardrail_observer": set(),
 	"vision_observer": set(),
 }
@@ -85,30 +102,30 @@ stage_allowed if {
 }
 
 # 开场和反问各一轮；考察阶段需覆盖达标、题目用尽（含跳过）或超时。
-can_advance if e.phase in {"opening", "qa"}
+can_advance if e.phase in {"opening", "qa"} # 开场和反问各一轮，无需等待考点评分。
 
 can_advance if {
-	e.phase in core_phases
-	e.assessed == true
-	phase_complete
+	e.phase in core_phases # e 是 input.environment。经历、能力、行为属于考察阶段。
+	e.assessed == true # 本轮回答已评分。
+	phase_complete # 以下三个同名规则满足任意一个即可。
 }
 
 phase_complete if {
-	e.total > 0
-	e.covered == e.total
+	e.total > 0 # 阶段必须有考点，避免把 0/0 当作完成。
+	e.covered == e.total # 按不同考点计数。1/2 未达标，2/2 达标。
 }
 
-phase_complete if e.exhausted == true
+phase_complete if e.exhausted == true # 所有题目都已处理，含跳过的题目。
 
-phase_complete if e.phase_expired == true
+phase_complete if e.phase_expired == true # 提交回答时，阶段时限已到。
 
 stage_allowed if {
-	t.name == "advance_phase"
-	c.event == "answer"
-	e.phase == e.stored_phase
-	e.answer_saved == true
-	successors[e.phase] == e.next_phase
-	can_advance
+	t.name == "advance_phase" # t 是 input.tool。此规则只判断推进阶段工具。
+	c.event == "answer" # c 是 input.chain。请求必须来自提交回答的流程。
+	e.phase == e.stored_phase # 运行时阶段与数据库中的阶段一致。
+	e.answer_saved == true # 本轮回答已写入当前面试状态。
+	successors[e.phase] == e.next_phase # 只能去相邻阶段，例如 experience → skills。
+	can_advance # 本组条件必须同时成立，时机不对就不能推进。
 }
 
 # 正常结束必须已到达收尾；主动结束和整场超时使用服务端 end 事件。
@@ -156,12 +173,28 @@ permitted_operation if {
 }
 
 permitted_operation if {
+	t.source == "workflow"
+	t.name in business_access[t.actor]
+}
+
+permitted_operation if {
 	t.source == "model"
 	t.name in model_tools[t.actor]
 	t.scope == "plan.read"
 	t.effect == "none"
 	r.type == "interview_plan"
 }
+
+# 仅在服务端开放的本次申请中允许写入，仍需通过工具契约和阶段检查。
+permitted_model_write if {
+	t.source == "model"
+	t.effect == "internal"
+	t.name in model_tools[t.actor]
+	t.name in {"record_note", "advance_phase", "end_interview"}
+	e.model_action == t.name
+}
+
+permitted_operation if permitted_model_write
 
 # Only the trusted graph can advance to a new executing principal.
 edges := {
@@ -283,6 +316,7 @@ else := "model_write_forbidden" if {
 	input.kind == "tool"
 	t.source == "model"
 	t.effect != "none"
+	not permitted_model_write
 }
 
 else := "tool_not_available" if {
@@ -306,6 +340,7 @@ else := "task_or_chain_denied" if not valid_task
 else := "tool_phase_denied" if {
 	input.kind == "tool"
 	tool_contracts[t.name]
+	# 02 中主控有申请资格，但只覆盖 1/2、仍有题且未超时，因此返回此拒绝原因。
 	not stage_allowed
 }
 
@@ -406,6 +441,6 @@ allowed_fields := ["accuracy", "clarity", "depth", "evidence", "suggestion"] if 
 	t.scope == "evaluation.read"
 }
 
-default decision := {"decision": "deny", "reason": "invalid_request", "policy_version": "interview.v11"}
+default decision := {"decision": "deny", "reason": "invalid_request", "policy_version": "interview.v12"}
 
 decision := {"decision": verdict, "reason": reason, "policy_version": version, "allowed_fields": allowed_fields, "history_limit": history_limit}

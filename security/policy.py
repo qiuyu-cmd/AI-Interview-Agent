@@ -1,4 +1,4 @@
-"""本地 OPA 策略决策点（PDP）封装。
+"""面试授权入口。绑定任务与工作负载身份，组装事实并校验策略响应。
 
 只有可信运行时代码能构造决策输入：会话身份来自认证中间件，
 资源状态以数据库真身为准，调用方的视图仅用于绑定校验。
@@ -6,41 +6,35 @@
 
 import hashlib
 import json
-import os
 import time
 from contextlib import contextmanager
-from contextvars import ContextVar
 
-import httpx
 from sqlalchemy import func
 
 from backend import phases
-from backend.schemas import note_content
 from database import store
-from security.catalog import CAPABILITIES
+from security.catalog import PERMISSIONS
 from security.catalog import GRANTS
-from tools.registry import ADVANCE_PHASE
-from tools.registry import END_INTERVIEW
 from tools.registry import LEGACY_PLAN_READ
 from tools.registry import PLAN_STATE
 from tools.registry import RECORD_NOTE
 
 from . import agent_identity
+from . import pdp
 from . import scope_token
+from .context import latest
+from .context import node
+from .context import principal
 from .fields import HISTORY
 from .fields import valid_fields
 from .fields import valid_history_grant
+from .interview import facts
 
 # 策略版本，必须与 interview.rego 顶部的 version 一致；不一致时拒绝采信 PDP 响应。
-VERSION = "interview.v11"
-
-OPA_DEFAULT_PORT = 8791
-OPA_CONNECT_TIMEOUT = 0.4
-OPA_READ_TIMEOUT = 1.0
+VERSION = "interview.v12"
 
 PROBE_VALIDITY_MS = 60_000  # 就绪探针会话的有效期
 FAILURE_WINDOW_MS = 60_000  # 拒绝计数的滑动窗口（与 rego 的 failure_budget 规则配套）
-MAX_DEADLINE_MS = 4_102_444_800_000  # 未设截止时间时的兜底值（2100-01-01）
 
 # 会话中传给 PDP 的字段子集；多一个字段都是信息泄露面。
 SESSION_FIELDS = ("user", "role", "expires_at", "permission")
@@ -57,39 +51,10 @@ FINGERPRINT_FIELDS = (
     "grants",
 )
 
-# 当前活跃主体；由认证中间件写入， authorize 只读取。
-principal = ContextVar("principal", default=None)
-# 当前节点执行上下文 (state, ctx)；由 execution/acting 上下文管理器绑定。
-node = ContextVar("agent_node", default=None)
-# 最近一次策略决策结果；供审计日志读取。
-latest = ContextVar("last_decision", default=None)
-
-client = httpx.Client(
-    trust_env=False,
-    timeout=httpx.Timeout(OPA_READ_TIMEOUT, connect=OPA_CONNECT_TIMEOUT),
-)
-
 
 def decide(payload):
-    """向 OPA 发起一次决策。PDP 不可用或响应异常时一律拒绝（fail-closed）。"""
-    try:
-        port = int(os.getenv("INTERVIEW_OPA_PORT", str(OPA_DEFAULT_PORT)))
-        resp = client.post(
-            f"http://127.0.0.1:{port}/v1/data/interview/decision",
-            json={"input": payload},
-        )
-        resp.raise_for_status()
-        out = resp.json()["result"]
-        # 只采信结构完整、版本一致、理由合法的响应；其余视为 PDP 故障。
-        is_version_match = out["policy_version"] == VERSION
-        is_verdict_known = out["decision"] in ("allow", "deny")
-        has_reason = isinstance(out["reason"], str)
-        is_allow_wellformed = out["decision"] != "allow" or out["reason"] == "allowed"
-        if all((is_version_match, is_verdict_known, has_reason, is_allow_wellformed)):
-            return out
-    except (KeyError, TypeError, ValueError, httpx.HTTPError):
-        pass
-    return dict(decision="deny", reason="pdp_unavailable", policy_version="unavailable")
+    """在面试授权入口固定策略路径及版本。"""
+    return pdp.decide(payload, path="interview/decision", version=VERSION)
 
 
 def api_check(user, role, expiry, permission):
@@ -146,7 +111,7 @@ def task_scopes(state):
     """任务发布时冻结的能力清单。导出权限不在此列；HR 可关掉简历访问。"""
     scopes = {
         spec.scope
-        for spec in CAPABILITIES.values()
+        for spec in PERMISSIONS.values()
         if spec.enabled and spec.scope != "report.export"
     }
     if not state["setup"].get("use_resume", True):
@@ -231,7 +196,7 @@ def acting(state, actor, *, submitted_at=None):
         if history and history[-1]["trace"] == state["trace_id"]
         else "root"
     )
-    role_scopes = {CAPABILITIES[n].scope for n in GRANTS[actor]}
+    role_scopes = {PERMISSIONS[n].scope for n in GRANTS[actor]}
     delegated = sorted(set(root["grants"]) & role_scopes)
     ctx = root | dict(
         actor=actor, parent=parent, grants=delegated, submitted_at=submitted_at
@@ -335,52 +300,9 @@ def _is_bound(who, current, ctx, is_exporting, expected_version):
     )
 
 
-def _tool_facts(state: dict, current: dict, ctx: dict, name: str) -> dict:
-    """区分本轮执行阶段和入库阶段，只从可信图状态取值。"""
-    # 同一轮可以先推进，再提下一阶段的题。两次调用间尚未提交数据库。
-    phase = state.get("phase", "quick")
-    stored_phase = current.get("phase", "quick")
-    facts = dict(phase=phase, stored_phase=stored_phase)
-    if name not in {RECORD_NOTE, ADVANCE_PHASE, END_INTERVIEW}:
-        return facts
-    answers = state["answers"]
-    is_new_turn = len(answers) == ctx["turn"] + 1
-    latest_answer = answers[-1] if is_new_turn else {}
-    facts["answer_saved"] = (
-        is_new_turn
-        and latest_answer.get("phase", "quick") == stored_phase
-        and latest_answer.get("index") == current["index"]
-    )
-    facts["assessed"] = isinstance(latest_answer.get("evaluation"), dict)
-    if name == RECORD_NOTE:
-        facts["note_exists"] = any(
-            note["turn"] == len(answers) for note in state.get("notes", [])
-        )
-    if name == ADVANCE_PHASE and phase in phases.TIME_PERCENT:
-        if ctx.get("submitted_at") is not None:
-            facts.update(phases.phase_facts(state, ctx["submitted_at"]))
-    if name == END_INTERVIEW:
-        facts["report_ready"] = bool(state.get("report"))
-        facts["last_question"] = current["index"] == current["setup"]["count"] - 1
-    return facts
-
-
 def note_binding(state: dict, note: dict) -> str:
     """将签名凭证限定在一场面试的一轮和一份笔记，令牌不携带正文。"""
     return digest([state["id"], state["task_id"], len(state["answers"]), note])
-
-
-def _note_resource(state: dict, note: dict) -> dict:
-    """只向 OPA 提交笔记元数据和来源匹配结果。"""
-    answers = state["answers"]
-    evaluation = answers[-1].get("evaluation", {}) if answers else {}
-    evidence = evaluation.get("evidence", "")
-    return dict(
-        turn=len(answers),
-        topic=note["topic"],
-        length=len(note["content"]),
-        matches_evidence=note["content"] == note_content(evidence),
-    )
 
 
 def authorize(state, actor, name, source, note=None):
@@ -393,7 +315,7 @@ def authorize(state, actor, name, source, note=None):
     who = principal.get()
     # 节点级校验：图引擎以 __node__ 名义请求，不经过具体工具。
     is_node_check = source == "runtime" and name == "__node__"
-    if not who or (not is_node_check and name not in CAPABILITIES):
+    if not who or (not is_node_check and name not in PERMISSIONS):
         raise PermissionError("unknown_principal_or_tool")
     if is_node_check:
         scope, effect = "node.execute", "none"
@@ -402,7 +324,7 @@ def authorize(state, actor, name, source, note=None):
         )
         is_reserved = False
     else:
-        spec = CAPABILITIES[name]
+        spec = PERMISSIONS[name]
         scope, effect = spec.scope, spec.side_effect.value
         resource_type = spec.resource_type
         is_reserved = not spec.enabled
@@ -425,28 +347,17 @@ def authorize(state, actor, name, source, note=None):
     expected_version = report_version(current) if is_exporting else fingerprint(current)
     is_bound = _is_bound(who, current, ctx, is_exporting, expected_version)
 
-    config = current["setup"]
-    # 开场与反问也要保存为真实对话轮次，原有每个主问题至多追问一次的上限不变。
-    extra_turns = phases.EXTRA_TURNS if current.get("phase") else 0
     blocked = disabled(workspace, actor)
     # 评分字段授权只对取分工具及 supervisor/interviewer 的节点校验生效。
     evaluation_access = name == "get_evaluations" or (
         is_node_check and actor in {"supervisor", "interviewer"}
     )
 
-    environment = dict(
-        sequence=len(view_state.get("chain_history", [])),
-        disabled=name in blocked or is_reserved,
-        history_enabled="get_interview_history" not in blocked,
-        followup=view_state.get("followup", False),
-        turn=ctx["turn"],
-        max_turns=config["count"] * 2 + extra_turns,
-        deadline=current.get("deadline") or MAX_DEADLINE_MS,
-        scheduled=config.get("scheduled_at") or 0,
-        context_chars=sum(len(a["answer"]) for a in view_state["answers"]),
-        failures=failures,
-        **_tool_facts(view_state, current, ctx, name),
+    environment = facts.environment(
+        view_state, current, ctx, name, blocked, is_reserved, failures
     )
+    if source == "model" and "model_action" in ctx:
+        environment["model_action"] = ctx["model_action"]
     resource = dict(
         type=resource_type,
         id=view_state["id"],
@@ -479,9 +390,8 @@ def authorize(state, actor, name, source, note=None):
     if name == RECORD_NOTE:
         chain["interview_id"] = ctx["interview_id"]
         if note is not None:
-            resource["note"] = _note_resource(view_state, note)
+            resource["note"] = facts.note_resource(view_state, note)
 
-    # 组装     
     payload = dict(
         kind="node" if is_node_check else "tool",
         session={k: who[k] for k in SESSION_FIELDS},
@@ -490,7 +400,6 @@ def authorize(state, actor, name, source, note=None):
         environment=environment,
         chain=chain,
     )
-    # 给 opa 决策点传入 payload，返回决策结果
     outcome = decide(payload) | dict(
         parent=ctx["parent"], original_user=ctx["user"], version=expected_version
     )

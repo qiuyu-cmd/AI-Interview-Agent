@@ -48,3 +48,28 @@ def project_evaluation(record, fields):
         if type(value) is not expected:
             raise PermissionError("invalid_evaluation_field")
     return data
+
+
+# 演示版只提取固定技能，避免将任意简历文本作为指令传给模型。
+SKILL_LABELS = (
+    "Python",
+    "Java",
+    "TypeScript",
+    "JavaScript",
+    "C++",
+    "React",
+    "Vue",
+    "FastAPI",
+    "Redis",
+    "MySQL",
+    "PostgreSQL",
+    "Docker",
+    "Kubernetes",
+    "Linux",
+    "数据分析",
+    "用户研究",
+    "产品设计",
+    "网络安全",
+    "项目管理",
+    "机器学习",
+)

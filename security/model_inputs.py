@@ -3,7 +3,7 @@
 from copy import deepcopy
 
 from backend import phases
-from backend.operations import SKILL_LABELS
+from security.fields import SKILL_LABELS
 from security.fields import HISTORY
 from security.fields import HISTORY_FIELDS
 from security.fields import project_evaluation

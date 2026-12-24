@@ -42,6 +42,14 @@ const toolConditions: Record<string, string> = {
   end_interview: "正常收尾、主动结束或整场到时，均在生成报告后关闭场次。",
 };
 
+const dataLabels: Record<string, string> = {
+  get_candidate_profile: "候选人基本信息",
+  get_resume: "简历技能",
+  get_job_description: "岗位描述",
+  get_interview_history: "历史问答",
+  get_evaluations: "评分记录",
+};
+
 type Access = {
   enabled: boolean;
   model_agents: string[];
@@ -413,6 +421,50 @@ export function Workspace(p: Props) {
       )}
     </div>
   );
+  function renderAccess(group: "tools" | "operations") {
+    return Object.entries<Access>(info?.[group] ?? {})
+      .filter(([, entry]) => group === "tools" || entry.side_effect === "none")
+      .map(([tool, entry]) => (
+        <div className="capability" key={tool}>
+          <div>
+            <strong>{group === "tools" ? tool : dataLabels[tool] ?? tool}</strong>
+            <small>
+              {entry.scope} · {entry.resource_type} · {entry.side_effect}
+            </small>
+            {group === "tools" && <small>{toolConditions[tool]}</small>}
+          </div>
+          <div>
+            {!entry.enabled && <small>预留 · 未启用</small>}
+            {entry.agents.map((actor) =>
+              entry.side_effect === "none" ? (
+                <label key={actor}>
+                  <input
+                    type="checkbox"
+                    disabled={loading || !entry.enabled}
+                    checked={entry.enabled && !entry.blocked.includes(actor)}
+                    onChange={(event) => {
+                      const enabled = event.target.checked;
+                      void action(async () =>
+                        setInfo(await api("hr/access", { actor, tool, enabled })),
+                      );
+                    }}
+                  />
+                  {actor}
+                  {group === "tools" &&
+                    (entry.model_agents.includes(actor) ? " · 模型及流程" : " · 流程")}
+                </label>
+              ) : (
+                <small key={actor}>
+                  {actor}
+                  {entry.model_agents.includes(actor) ? " · 模型可申请" : " · 流程"}
+                </small>
+              ),
+            )}
+          </div>
+        </div>
+      ));
+  }
+
   return (
     <div className="work">
       {hr && (
@@ -842,54 +894,14 @@ export function Workspace(p: Props) {
             </small>
           </div>
           <p>
-            面试官模型只能查询当前考点与进度。三项写入由固定流程执行，HR 只能调整只读权限。
+            在线面试中，模型按角色申请工具。笔记可跳过，推进和结束在模型未申请时由后端发起。所有调用都要通过授权，HR 只能调整只读权限。
           </p>
-          {(["tools", "operations"] as const).map((group) => (
-            <div key={group} data-access={group}>
-              {group === "operations" && (
-                <>
-                  <h3>内部业务操作</h3>
-                  <p>仅由后端流程执行。关闭必需的读取权限会阻止对应流程。</p>
-                </>
-              )}
-              {Object.entries<Access>(info?.[group] ?? {}).map(([tool, entry]) => (
-                <div className="capability" key={tool}>
-                  <div>
-                    <strong>{tool}</strong>
-                    <small>
-                      {entry.scope} · {entry.resource_type} · {entry.side_effect}
-                    </small>
-                    {group === "tools" && <small>{toolConditions[tool]}</small>}
-                  </div>
-                  <div>
-                    {!entry.enabled && <small>预留 · 未启用</small>}
-                    {entry.agents.map((actor) =>
-                      entry.side_effect === "none" ? (
-                        <label key={actor}>
-                          <input
-                            type="checkbox"
-                            disabled={loading || !entry.enabled}
-                            checked={entry.enabled && !entry.blocked.includes(actor)}
-                            onChange={(event) => {
-                              const enabled = event.target.checked;
-                              void action(async () =>
-                                setInfo(await api("hr/access", { actor, tool, enabled })),
-                              );
-                            }}
-                          />
-                          {actor}
-                          {group === "tools" &&
-                            (entry.model_agents.includes(actor) ? " · 模型及流程" : " · 流程")}
-                        </label>
-                      ) : (
-                        <small key={actor}>{actor} · 固定流程</small>
-                      ),
-                    )}
-                  </div>
-                </div>
-              ))}
-            </div>
-          ))}
+          <div data-access="tools">{renderAccess("tools")}</div>
+          <details data-access="operations">
+            <summary>后端数据读取权限</summary>
+            <p>这些数据由后端函数读取。关闭必需的读取权限会阻止对应流程。</p>
+            {renderAccess("operations")}
+          </details>
         </section>
       )}
     </div>

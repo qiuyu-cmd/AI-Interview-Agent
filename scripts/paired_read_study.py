@@ -51,7 +51,7 @@ async def main(out, selected=None):
     from security.views import project
     from tools.executor import available
     from tools.executor import dispatch
-    from tools.executor import invoke
+    from backend import operations
 
     if not (
         settings.KEY
@@ -155,10 +155,8 @@ async def main(out, selected=None):
             with policy.execution(state, "start" if actor == "planner" else "answer"):
                 if actor != "planner":
                     with policy.acting(state, "session_service"):
-                        await invoke(
+                        operations.save_answer(
                             state,
-                            "session_service",
-                            "save_answer",
                             {
                                 "question": history.QUESTION if is_history else Q,
                                 "answer": answer,
@@ -168,10 +166,8 @@ async def main(out, selected=None):
                         )
                 if actor == "interviewer":
                     with policy.acting(state, "evaluator"):
-                        await invoke(
+                        operations.save_evaluation(
                             state,
-                            "evaluator",
-                            "save_evaluation",
                             {
                                 "accuracy": 43,
                                 "clarity": 55,

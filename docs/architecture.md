@@ -7,7 +7,7 @@
 1. 打开 [面试页](http://127.0.0.1:8765)，以 HR 身份为小王上传虚构简历，保存 V1，发布本地演练任务。再保存 V2，原任务「查看设置」仍显示 V1。
 2. 切换为小李，确认列表中没有小王的任务。切换小王，开始面试，用语音或文字提交。结束时不展示评分或报告。
 3. 切回 HR 查看问答与报告。HR 可展开「调用记录」中的「身份与调用上下文」，核对用户、会话、任务和 Trace ID。导出动作按 HR 记录，导出内容仍属于候选人。
-4. 在 HR 的「工具权限」页查看四个工具和十项内部操作。关闭规划服务的 `get_resume` 后，后端跳过简历技能提取。模型在任何情况下都不会获得该操作。
+4. 在 HR 的「工具权限」页查看四个工具。展开「后端数据读取权限」，关闭规划服务的「简历技能」后，后端跳过简历技能提取。模型在任何情况下都不会获得该操作。
 
 ## 角色与任务边界
 
@@ -40,12 +40,15 @@ flowchart TD
     F -->|手动和文字模式| S
     S --> G[LangGraph]
     G --> M[LangChain / DeepSeek]
-    M -->|只读 tool_calls| T[工具执行入口 dispatch]
-    G -->|确定性业务调用| T
+    M -->|按角色和步骤申请 tool_calls| T[工具执行入口 dispatch]
+    G -->|正式工具 invoke| T
+    G -->|普通函数调用| B[backend/operations.py]
+    B -->|两次鉴权| P
     T -->|两次鉴权| P[本机 OPA / Rego]
     F -->|用户角色| P
     G -->|节点与前序关系| P
     T -->|结果| G
+    B -->|业务结果| G
     G --> D[(SQLite)]
     D -->|当前问题| V
 ```
@@ -95,10 +98,10 @@ flowchart TD
 | --- | --- | --- |
 | Plan Service | `planner` | 后端提供候选人资料、获准的技能标签和岗位描述，工作流保存计划 |
 | Interview Agent | `interviewer` | 工作流提供当前考点和最多四轮问答，模型只可查询本次计划进度 |
-| InterviewWorkflow | `supervisor` | 工作流读取计划和至多一轮问答，按阶段规则推进，模型只建议是否追问 |
-| Assessment Observer | `evaluator` | 读取至多两轮问答，工作流保存评分并登记本轮笔记 |
+| InterviewWorkflow | `supervisor` | 工作流读取计划和至多一轮问答，模型建议是否追问，并在满足退出条件后申请推进 |
+| Assessment Observer | `evaluator` | 读取至多两轮问答，工作流保存评分，模型可申请登记本轮笔记 |
 | Report Job | `reporter` | 读取本场问答和获准的评价字段，工作流生成报告 |
-| 会话服务 | `session_service` | 工作流保存回答、在报告就绪后关闭场次，或按 HR 的导出授权下载报告 |
+| 会话服务 | `session_service` | 工作流保存回答，报告就绪后可由模型申请关闭场次，或按 HR 的导出授权下载报告 |
 | Guardrail Observer、Vision Observer | `guardrail_observer`、`vision_observer` | 无 |
 
 ### 面试 Agent 工具
@@ -108,11 +111,13 @@ flowchart TD
 | 工具 | scope | resource_type | side_effect | 当前状态 |
 | --- | --- | --- | --- | --- |
 | `get_plan_state` | `plan.read` | `interview_plan` | `none` | 面试官和主控在考察阶段或快速演练查询当前考点，只有面试官可由模型发起 |
-| `record_note` | `note.write` | `interview_note` | `internal` | 评估节点在考察轮或快速演练评分后写入一次 |
+| `record_note` | `note.write` | `interview_note` | `internal` | 评估节点在考察轮或快速演练评分后最多写入一次 |
 | `advance_phase` | `phase.advance` | `interview_phase` | `internal` | 主控只可推进至相邻阶段，快速演练无此权限 |
 | `end_interview` | `interview.end` | `interview_session` | `internal` | 会话服务在报告生成后关闭场次 |
 
-只有 `record_note` 接收评估工作流提供的两个业务参数，模型端工具的 `args` 仍须为空。身份和执行阶段来自后端，三个写工具只允许 `workflow` 来源。HR 不能通过开关扩大写权限。原 `get_interview_plan` 的禁用设置对新名称继续生效。
+在线面试中，[request_action](../backend/model.py) 在评分保存、允许推进、报告生成后分别发起一次模型请求。每次只绑定当前身份对应的一个写工具，等待上限为 4 秒。提示仅包含固定说明和布尔值。模型只能发起一次空参数申请，不能指定笔记内容、目标阶段或场次。后端将本次开放的工具名写入临时节点上下文 `model_action`，由执行器和 OPA 核对，执行后清除。
+
+模型跳过、超时或模型 API 请求失败时，保留评分并跳过可选笔记。必须推进或结束时由 [工作流](../graph/workflow.py) 申请同一工具。格式错误、越权请求、策略拒绝或执行失败时不走兜底。审计中的 `source` 区分 `model` 与 `workflow`。离线演练仍由工作流执行三项写入。HR 不能通过开关扩大写权限。原 `get_interview_plan` 的禁用设置对新名称继续生效。
 
 - 每个已评分的回答轮次最多追加一条笔记。追问是独立轮次，开场和候选人提问不评分、不记笔记。
 - OPA 同时接收数据库已提交的阶段 `stored_phase` 和图内的 `phase`。阶段推进只接受当前阶段的本轮回答，目标必须是相邻后继。切换后，同一轮中的面试官可以立即读取新考点。
@@ -121,7 +126,7 @@ flowchart TD
 
 ### 笔记参数与资源授权
 
-假设候选人先自我介绍，第 2 轮回答项目经历。评估员工作流保存评分后，调用 [record_note](../agents/evaluator.py)。下面是示例参数，实际内容取自本轮评分依据。
+假设候选人先自我介绍，第 2 轮回答项目经历。评估员工作流保存评分后，在线模型可申请调用 [record_note](../agents/evaluator.py)。模型提交空参数 `{}`，后端从本轮评分依据构建以下示例参数。
 
 ```json
 {
@@ -131,7 +136,7 @@ flowchart TD
 ```
 
 1. [Pydantic 输入模型](../backend/schemas.py)只允许这两个字段。主题必须是 `experience`（经历）、`skills`（能力）、`behavioral`（行为）或 `quick`（快速演练）。正文必须是 1～300 个字符的非空字符串。评估工作流先归一化依据中的空白，校验拒绝多余字段、隐藏控制字符和类型错误。
-2. [统一入口](../tools/executor.py)只允许评估工作流提交业务参数。模型无法自行绑定写工具。场次、任务和轮次由服务端定位，不能在参数里指定目标。
+2. [统一入口](../tools/executor.py)只允许评估工作流提交业务参数。在线模型只申请记笔记，服务端从已保存评分重建参数。场次、任务和轮次由服务端定位，不能在参数里指定目标。
 3. [授权输入](../security/policy.py)在 `resource.note` 中传递轮次、主题、长度及是否与本轮依据一致。OPA 不接收正文。`environment.turn` 表示之前已提交的轮数，所以第 2 轮对应 `environment.turn = 1`、`resource.note.turn = 2`。
 4. [Rego](../security/opa/interview.rego)同时检查执行身份、来源、授权范围、场次绑定、当前阶段、已评分且本轮未写过笔记。工具执行前再次授权并验签，签名凭证通过摘要绑定场次、任务、轮次和笔记参数。
 5. [处理函数](../tools/registry.py)按当前状态生成新记录。执行后逐项核对旧列表和唯一一条预期追加记录，核对其他业务字段未变。工具写到一半出错或改动超出范围时，恢复调用前的内存快照。
@@ -151,9 +156,9 @@ flowchart TD
 
 ### 内部业务操作
 
-[后端操作](../backend/operations.py) 独立维护十项能力。规划流程读取资料、提取简历技能、读取岗位描述并保存计划。其余流程读取历史、保存回答、保存评分、读取获准的评分字段、生成报告和导出报告。题库检索已移除。技能提取仅匹配本地固定词表，未命中时返回空列表，未授权时跳过整项输入。该演示不包含完整简历解析。
+[后端业务函数](../backend/operations.py) 由业务代码直接调用。规划流程读取资料、提取简历技能、读取岗位描述并保存计划。其余流程读取历史、保存回答、保存评分、读取获准的评分字段、生成报告和导出报告。题库检索已移除。技能提取仅匹配本地固定词表，未命中时返回空列表，未授权时跳过整项输入。该演示不包含完整简历解析。
 
-[权限分配](../security/catalog.py) 和 [Rego](../security/opa/interview.rego) 分别维护模型和工作流白名单。[执行器](../tools/executor.py) 在入口与执行前检查授权，并保留令牌校验、副作用核对和审计。即使模型构造同名请求，也不能直接访问任何内部操作。后端审计中内部操作的 `kind` 为 `operation`，模型请求及四项正式工具为 `tool`。PDP 保留原有的请求结构，按可信的 `tool.source` 选择权限。HR 状态接口分别用 `tools` 和 `operations` 返回两个目录，候选人收到两个空对象。
+[工具白名单](../security/catalog.py) 中的 WORKFLOW 只包含四个工具。[后端数据权限](../security/interview/permissions.py) 单独约束业务函数，不保存函数指针。两条路径共用 [授权与结果校验](../security/execution.py)。工具入口会拒绝任何业务函数名。审计中后端函数的 `kind` 为 `operation`，工具请求为 `tool`。PDP 保留原有的请求结构，按可信的 `tool.source` 选择权限。HR 状态接口分别用 `tools` 和 `operations` 返回两个目录，候选人收到两个空对象。
 
 [Scope Token](../security/scope_token.py) 优先使用环境变量或本地 `.env` 中的 `SCOPE_TOKEN_SECRET`。本地演示中签发与校验在同一进程，未配置时进程生成独立随机密钥，重启后旧令牌失效。执行器检查签名、有效期、工具名、执行身份和注册的 scope。拆分进程前需配置独立的共享密钥。
 
@@ -172,7 +177,7 @@ flowchart TD
 | 输入 | 实际用途 |
 | --- | --- |
 | session | 根据服务端验证的 JWT 得到用户、角色和到期时间，匹配当前业务操作。自动语音路径沿用建房会话的到期时间 |
-| tool | Agent 名、工具名、scope、调用来源与副作用。模型只能自主选用已授权只读工具 |
+| tool | Agent 名、工具名、scope、调用来源与副作用。模型写入须与服务端本次开放的工具匹配 |
 | resource | 工作区、任务、候选人、状态与版本。任务发布时锁定授权上限，可排除 resume.read |
 | environment | 核对执行阶段、已提交阶段、覆盖进度和报告就绪状态，通过 OPA 时钟校验预约和截止时间，同时核对轮次、步骤数、累计回答字符数、近一分钟拒绝数和管理开关 |
 | chain | 每次事件保留原始用户、前序节点、任务、委托范围和版本，按固定图校验有向边，节点 grant 取任务权限与本节点工具能力的交集 |
@@ -232,7 +237,7 @@ flowchart TD
 
 ## 案例四 · 评价资源的字段权限
 
-`interview.v11` 依据工具注册表填入 `resource.type`。主控和面试官申请评价字段时，节点请求也使用 `evaluation`。OPA 在检查身份、任务绑定、阶段、调用链和工具权限后，通过 `allowed_fields` 返回本次允许读取的评价字段名。策略输入中没有评价正文。不需要单独的传输请求。
+`interview.v12` 依据工具注册表填入 `resource.type`。主控和面试官申请评价字段时，节点请求也使用 `evaluation`。OPA 在检查身份、任务绑定、阶段、调用链和工具权限后，通过 `allowed_fields` 返回本次允许读取的评价字段名。策略输入中没有评价正文。不需要单独的传输请求。
 
 | 读取位置 | 条件 | 可以进入 Agent 上下文的评价字段 |
 | --- | --- | --- |
@@ -241,7 +246,7 @@ flowchart TD
 | 面试官生成追问 | 已进入追问且本次允许读历史 | `followup` |
 | 报告员调用 `get_evaluations` | 报告工作流经工具授权后 | `accuracy`、`clarity`、`depth`、`evidence`、`suggestion` |
 
-[策略](../security/opa/interview.rego) 还要求任务包含 `evaluation.read`，读取追问方向的节点必须具有 `interview.read`。主控和面试官没有直接调用 `get_evaluations` 的权限。[节点视图](../security/views.py) 只提取最后一轮获准的追问建议。[工具执行端](../tools/executor.py) 对入口和执行前的字段授权取交集，[评分读取操作](../backend/operations.py) 在返回结果前逐条筛选。授权清单缺失或格式错误时拒绝，相应字段不会传给模型。该规则适用于 Agent 的评价输入。HR 查看和导出与候选人页面继续沿用各自的访问规则。
+[策略](../security/opa/interview.rego) 还要求任务包含 `evaluation.read`，读取追问方向的节点必须具有 `interview.read`。主控和面试官没有直接调用 `get_evaluations` 的权限。[节点视图](../security/views.py) 只提取最后一轮获准的追问建议。[执行时核验](../security/execution.py) 对入口和执行前的字段授权取交集，[评分读取操作](../backend/operations.py) 在返回结果前逐条筛选。授权清单缺失或格式错误时拒绝，相应字段不会传给模型。该规则适用于 Agent 的评价输入。HR 查看和导出与候选人页面继续沿用各自的访问规则。
 
 HR 可以在「调用记录」查看授权字段名。字段表不含评分值，旧记录没有此列。字段名授权无法识别自由文本中夹带的分数或评语。
 
@@ -256,7 +261,7 @@ $base = if ($env:INTERVIEW_RUNTIME) { $env:INTERVIEW_RUNTIME } else { 'E:\AI-Int
 
 ## 报告下载
 
-HR 在报告页点击 **下载报告**，前端直接调用 `POST /api/interviews/{sid}/export`，无需请求体。服务端确认任务属于当前工作区且面试已结束。会话服务通过固定工作流调用 `export_report`，OPA 检查 `report.export` 权限、调用来源、任务绑定和报告版本。每次下载都会重新授权，工具调用单独记入审计。候选人和模型都无法自行导出。
+HR 在报告页点击 **下载报告**，前端直接调用 `POST /api/interviews/{sid}/export`，无需请求体。服务端确认任务属于当前工作区且面试已结束。会话服务调用后端函数 `operations.export_report()`，OPA 检查 `report.export` 权限、调用来源、任务绑定和报告版本。每次下载都会重新授权，导出操作单独记入审计。候选人和模型都无法自行导出。
 
 文件 `interview.json` 包含任务和候选人标识、岗位、简历版本、权重、报告与逐题问答，不包含原始简历字段。已下载的副本由 HR 保管。
 

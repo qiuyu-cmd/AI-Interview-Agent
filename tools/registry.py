@@ -2,7 +2,8 @@
 
 from backend import phases
 from backend.schemas import NoteInput
-from backend.schemas import note_content
+from security.interview import validators
+from security.interview.validators import expected_note
 from security.resources import Capability
 from security.resources import Origin
 from security.resources import Resource
@@ -29,23 +30,6 @@ def _plan_state(state: dict, _payload: object) -> dict:
         if phase not in phases.CORE:
             result.pop("topic")
     return result
-
-
-def expected_note(state: dict) -> dict:
-    """从执行前的可信快照重建本轮允许追加的唯一笔记。"""
-    answer = state["answers"][-1]
-    rating = answer["evaluation"]
-    phase = state.get("phase", "quick")
-    return dict(
-        turn=len(state["answers"]),
-        phase=phase,
-        index=answer["index"],
-        followup=answer["followup"],
-        skipped=answer["answer"] == phases.SKIP,
-        needs_followup=bool(rating.get("followup")),
-        topic=phase,
-        content=note_content(rating["evidence"]),
-    )
 
 
 def _record_note(state: dict, payload: dict) -> None:
@@ -84,24 +68,30 @@ REGISTRY = {
         scope="note.write",
         resource=Resource(ResourceKind.INTERVIEW_NOTE, "{self}/notes"),
         side_effect=SideEffect.INTERNAL,
-        origin=Origin.INTERNAL,
+        origin=Origin.GUARDED,
         handler=_record_note,
+        description="按本轮已保存的评分依据追加一条笔记，不接受自拟内容",
+        expected_update=validators.append_note,
         contract=tuple(NoteInput.model_fields),
     ),
     ADVANCE_PHASE: Capability(
         scope="phase.advance",
         resource=Resource(ResourceKind.INTERVIEW_PHASE, "{self}/phase"),
         side_effect=SideEffect.INTERNAL,
-        origin=Origin.INTERNAL,
+        origin=Origin.GUARDED,
         handler=_advance_phase,
+        description="申请进入当前面试的下一阶段，目标由后端确定",
+        expected_update=validators.advance_phase,
         contract=(),
     ),
     END_INTERVIEW: Capability(
         scope="interview.end",
         resource=Resource(ResourceKind.INTERVIEW_SESSION, "{self}/status"),
         side_effect=SideEffect.INTERNAL,
-        origin=Origin.INTERNAL,
+        origin=Origin.GUARDED,
         handler=_end_interview,
+        description="报告已生成，申请关闭当前面试",
+        expected_update=validators.end_interview,
         contract=(),
     ),
 }
@@ -122,4 +112,7 @@ ACTORS = {
 # 模型端采用显式白名单。注册新能力不自动获得调用权。
 TOOLS = {
     "interviewer": frozenset({PLAN_STATE}),
+    "evaluator": frozenset({RECORD_NOTE}),
+    "supervisor": frozenset({ADVANCE_PHASE}),
+    "session_service": frozenset({END_INTERVIEW}),
 }

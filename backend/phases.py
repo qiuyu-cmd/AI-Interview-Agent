@@ -180,14 +180,16 @@ def successor(phase: str) -> str:
 
 def phase_facts(state: dict, submitted_at: int) -> dict:
     """供策略判断阶段是否可结束，不向 OPA 传递面试正文和评分。"""
+    # indices 是本阶段计划中的全部考点。visited 包括跳过的题目，追问按原题号去重。
     indices = set(_indices(state))
     visited = {
         row["index"] for row in state["answers"] if row.get("phase") == state["phase"]
     }
+    # covered 只统计实际作答的考点。即使 covered < total，也可能已经没有题可问。
     covered, total = _coverage(state)
     return dict(
-        next_phase=successor(state["phase"]),
-        phase_expired=timed_out(state, submitted_at),
+        next_phase=successor(state["phase"]),  # 服务端给出唯一后继，主控不能指定跳转目标。
+        phase_expired=timed_out(state, submitted_at),  # 使用提交时间，不把评分耗时算进去。
         covered=covered,
         total=total,
         exhausted=bool(indices) and indices == visited,

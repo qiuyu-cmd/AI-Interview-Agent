@@ -1,6 +1,6 @@
 """权限控制核心包。
 
-包含策略决策封装（policy）、权限目录（catalog/resources）、调用凭证
-（scope_token/agent_identity）、字段投影与模型输入约束（fields/views/model_inputs）
-以及数据溯源（provenance）。各文件用途见同目录 README.md。
+pep、pdp、post_exec 提供入口检查、策略通信和结果核验。
+policy 负责面试授权编排，interview 包提供业务事实、参数和状态变化规则。
+各文件用途与新增能力步骤见同目录 README.md。
 """

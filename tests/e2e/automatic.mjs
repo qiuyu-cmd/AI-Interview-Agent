@@ -1,10 +1,10 @@
 import { checkFollowup } from "./check-playback.mjs";
 import { assign } from "./assignment.mjs";
-const { chromium } = require("playwright-core");
 import path from "node:path";
 import assert from "node:assert/strict";
 import { createRequire } from "node:module";
 const require = createRequire(new URL("../../frontend/package.json", import.meta.url));
+const { chromium } = require("playwright-core");
 const folder = path.resolve(import.meta.dirname, "../../.runtime");
 const browser = await chromium.launch({
   channel: "chrome",
@@ -60,7 +60,11 @@ try {
   const tools = page.locator('[data-access="tools"] .capability');
   await tools.nth(3).waitFor();
   assert.equal(await tools.count(), 4);
-  assert.equal(await page.locator('[data-access="operations"] .capability').count(), 10);
+  const dataAccess = page.locator('details[data-access="operations"]');
+  assert.equal(await dataAccess.locator(".capability:visible").count(), 0);
+  await dataAccess.locator("summary").click();
+  assert.equal(await dataAccess.locator(".capability:visible").count(), 5);
+  await dataAccess.locator("summary").click();
   await snap("hr-tools");
   console.log("Mock JWT account switching OK");
 } catch (e) {

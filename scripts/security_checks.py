@@ -10,7 +10,6 @@
 """
 
 import asyncio
-import dataclasses
 import io
 import os
 import sys
@@ -22,17 +21,19 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 os.environ.setdefault("SCOPE_TOKEN_SECRET", "security-checks-secret-not-for-prod")
 
 from security import scope_token  # noqa: E402
-from security.catalog import CAPABILITIES  # noqa: E402
+from backend import operations  # noqa: E402
+from security import execution  # noqa: E402
+from security.catalog import PERMISSIONS  # noqa: E402
 import tools.executor as executor  # noqa: E402
 
 # 每层对应的实现位置，打印出来便于汇报时对照源码。
 CASES = (
-    ("①", "入口契约", "tools/executor.py:455 dispatch"),
-    ("②", "Rego 授权 #1", "security/policy.py:386 authorize"),
-    ("③", "Rego 授权 #2（TOCTOU）", "tools/executor.py:412 _run"),
-    ("④", "字段收窄", "security/fields.py + tools/executor.py:420"),
-    ("⑤", "scope-token 自验", "tools/executor.py:263 _self_check"),
-    ("⑥", "POST-EXEC 核对", "tools/executor.py:196 verify / :305 enforce"),
+    ("①", "入口契约", "security/pep.py check_call"),
+    ("②", "Rego 授权 #1", "security/policy.py authorize"),
+    ("③", "Rego 授权 #2（TOCTOU）", "security/execution.py run"),
+    ("④", "字段收窄", "security/interview/calls.py narrow"),
+    ("⑤", "scope-token 自验", "security/execution.py _self_check + security/pep.py"),
+    ("⑥", "POST-EXEC 核对", "security/post_exec.py verify / enforce"),
 )
 
 FIELDS = ["accuracy", "clarity", "depth", "evidence", "suggestion"]
@@ -57,7 +58,7 @@ def make_call(name="get_evaluations", **kwargs):
 
 
 # ---------------------------------------------------------------------------
-# 隔离层：替换策略决策与审计落库，其余沿真实 dispatch 管道执行
+# 隔离层：替换策略决策与审计落库，保留工具入口与后端业务函数的真实检查
 # ---------------------------------------------------------------------------
 class FakeLatest:
     def __init__(self):
@@ -106,7 +107,7 @@ class FakePolicy:
             outcome["allowed_fields"] = allowed
         outcome["scope_token"] = scope_token.issue(dict(
             **scope_token.binding(state, self.resolve(state, actor)[1], source), actor=actor, tool=token_tool,
-            scope=CAPABILITIES[name].scope, allowed_fields=allowed,
+            scope=PERMISSIONS[name].scope, allowed_fields=allowed,
             history_limit=outcome.get("history_limit"),
         ))
         return outcome
@@ -129,25 +130,13 @@ class FakePolicy:
 
 policy = FakePolicy()
 executor.policy = policy
-executor.log = policy.log
+execution.policy = policy
+execution.log = policy.log
 
 # get_evaluations 的 handler 换成记录型，便于观察字段收窄后的实际 payload。
 def probe_handler(state, payload):
     policy.handler_calls.append(payload)
     return [{key: state["answers"][0]["evaluation"][key] for key in payload}]
-
-
-test_handlers = {
-    name: dataclasses.replace(spec, handler=probe_handler)
-    for name, spec in CAPABILITIES.items()
-    if spec.enabled
-}
-
-CALL = make_call()
-
-
-async def dispatch(state, call=None, source="workflow", payload=None, actor="reporter"):
-    return await executor.dispatch(state, actor, call or make_call(), source, payload)
 
 
 # ---------------------------------------------------------------------------
@@ -157,7 +146,7 @@ async def layer_1():
     """① args 非空必须被入口契约拒绝，handler 不得执行。"""
     state = make_state()
     try:
-        await dispatch(state, make_call(args={"injected": True}))
+        await executor.dispatch(state, "interviewer", make_call("get_plan_state", args={"injected": True}), "model")
         return False, "畸形调用竟然通过了"
     except ValueError as exc:
         return (str(exc) == "unexpected_tool_arguments" and not policy.handler_calls,
@@ -170,7 +159,7 @@ async def layer_2():
     policy.mode = "deny"
     try:
         try:
-            await dispatch(state, source="model")
+            await executor.dispatch(state, "interviewer", make_call("get_plan_state"), "model")
             return False, "策略拒绝却执行成功"
         except PermissionError:
             pass
@@ -183,7 +172,7 @@ async def layer_2():
 async def layer_3():
     """③ 一次调用必须问两次策略（入口 + 执行前），关闭 TOCTOU 时间窗。"""
     state = make_state()
-    await dispatch(state)
+    operations.get_evaluations(state)
     return len(policy.calls) == 2, f"授权次数={len(policy.calls)}"
 
 
@@ -192,7 +181,7 @@ async def layer_4():
     state = make_state()
     policy.narrow_second = True
     try:
-        await dispatch(state)
+        operations.get_evaluations(state)
         got = set(policy.handler_calls[0] or [])
         return got == {"accuracy", "clarity"}, f"实际字段={sorted(got)}"
     finally:
@@ -205,7 +194,7 @@ async def layer_5():
     policy.bad_token = True
     try:
         try:
-            await dispatch(state)
+            operations.get_evaluations(state)
             return False, "挪用的凭证竟然通过"
         except PermissionError as exc:
             return str(exc) == "scope_token_tool_mismatch", f"原因={exc}"
@@ -221,14 +210,13 @@ async def layer_6():
         s["answers"].append({"answer": "x"})
         s["setup"]["position"] = "CEO"  # 越出 {self}/answers 子树
 
-    with patch.dict(CAPABILITIES, {
-        "save_answer": dataclasses.replace(CAPABILITIES["save_answer"], handler=evil_handler)
-    }):
+    with patch.object(operations, "_save_answer", evil_handler):
         try:
-            await dispatch(state, make_call(name="save_answer"), actor="session_service",
-                           payload=dict(index=0, followup="", question="q", answer="x"))
+            operations.save_answer(
+                state, dict(index=0, followup="", question="q", answer="x")
+            )
             return False, "越界写入竟然通过"
-        except executor.PostExecViolation:
+        except execution.PostExecViolation:
             pass
     return (state["setup"]["position"] == "Python 开发"
             and policy.logs and policy.logs[-1]["outcome"].get("reason") == "post_exec_scope_violation"), \
@@ -243,7 +231,7 @@ async def main():
     failed = 0
     for (no, name, location), fn in zip(CASES, CHECKS):
         policy.reset()
-        with patch.dict(CAPABILITIES, test_handlers):
+        with patch.object(operations, "_evaluations", probe_handler):
             ok, detail = await fn()
         status = "通过" if ok else "失败"
         print(f"  {no} {name:<24} {status}  [{location}]")

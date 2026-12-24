@@ -9,12 +9,16 @@ from pathlib import Path
 
 import pytest
 
-from backend.operations import OPERATIONS
+from backend import operations
+from security import execution
+from security.interview.permissions import BUSINESS_ACCESS
+from security.interview.permissions import BUSINESS_RULES
 from backend.schemas import NoteInput
 from security import policy
 from security import scope_token
 from security.catalog import GRANTS
 from security.catalog import WORKFLOW
+from security.catalog import validate_catalog
 from tools import executor
 from tools.registry import PLAN_STATE
 from tools.registry import RECORD_NOTE
@@ -34,18 +38,25 @@ def test_workflow_assignments():
     from security.policy import task_scopes
     from tools.executor import CATALOG
     from tools.executor import available
-    from tools.executor import readable_names
 
     assert set(REGISTRY) == set(CONTROLLED) | {PLAN_STATE}
     assert set(CATALOG) == {PLAN_STATE}
-    assert len(OPERATIONS) == 10
-    assert not OPERATIONS.keys() & REGISTRY.keys()
+    assert set().union(*WORKFLOW.values()) == set(REGISTRY)
+    assert len(BUSINESS_RULES) == 10
+    assert all(callable(getattr(operations, name)) for name in BUSINESS_RULES)
+    assert all(not hasattr(rule, "handler") for rule in BUSINESS_RULES.values())
+    assert not BUSINESS_RULES.keys() & REGISTRY.keys()
     for name, expected in CONTROLLED.items():
         spec = REGISTRY[name]
         assert (spec.scope, spec.resource_type, spec.side_effect.value) == expected
         assert spec.enabled and callable(spec.handler)
         assert spec.contract == (("topic", "content") if name == "record_note" else ())
-        assert all(name not in names for names in TOOLS.values())
+        owners = [actor for actor, names in TOOLS.items() if name in names]
+        assert len(owners) == 1 and name in WORKFLOW[owners[0]]
+        tool = executor.make_tool(name, actor=owners[0])
+        assert tool.args == {}
+        with pytest.raises(PermissionError, match="dispatch_required"):
+            tool.invoke({})
         assert sum(name in names for names in WORKFLOW.values()) == 1
 
     grants = task_scopes({"setup": {"count": 5}})
@@ -58,7 +69,7 @@ def test_workflow_assignments():
         expected = [PLAN_STATE] if actor == "interviewer" else []
         assert [tool.name for tool in available(actor, {})] == expected
     for actor in ("interviewer", "supervisor"):
-        assert readable_names(actor, {}) == {PLAN_STATE, "get_interview_history"}
+        assert execution.read_access(actor, {}, GRANTS) == {PLAN_STATE, "get_interview_history"}
     with pytest.raises(PermissionError, match="dispatch_required"):
         CATALOG[PLAN_STATE].invoke({})
 
@@ -75,11 +86,12 @@ def test_python_and_opa_permissions_agree():
             "-f",
             "raw",
             "[data.interview.model_tools, data.interview.workflow, "
-            "data.interview.tool_contracts]",
+            "data.interview.tool_contracts, data.interview.business_access]",
         ],
         cwd=root,
     )
-    agents, workflow, contracts = json.loads(output)
+    agents, workflow, contracts, business = json.loads(output)
+    assert {k: set(v) for k, v in business.items()} == BUSINESS_ACCESS
     assert {k: set(v) for k, v in agents.items()} == TOOLS
     assert {k: set(v) for k, v in workflow.items()} == WORKFLOW
     assert contracts == {
@@ -96,7 +108,7 @@ def test_interviewer_write_denied_even_with_incorrect_allow(monkeypatch, source)
     audit = []
     monkeypatch.setattr(executor.policy, "resolve", lambda *_: (state, {}))
     monkeypatch.setattr(executor.policy, "authorize", lambda *_: {"decision": "allow"})
-    monkeypatch.setattr(executor, "log", lambda *args: audit.append(args[-1]))
+    monkeypatch.setattr(execution, "log", lambda *args: audit.append(args[-1]))
     for name in CONTROLLED:
         call = {"id": "t", "args": {}, "name": name}
         with pytest.raises(PermissionError, match="tool_not_available"):
@@ -109,7 +121,7 @@ def test_interviewer_write_denied_even_with_incorrect_allow(monkeypatch, source)
 def test_cannot_supply_target_or_note_payload(monkeypatch):
     """工作流和模型都不能将自填的业务参数交给正式工具。"""
 
-    monkeypatch.setattr(executor, "log", lambda *_: None)
+    monkeypatch.setattr(execution, "log", lambda *_: None)
     state = {"id": "test", "phase": "experience"}
     for name in CONTROLLED:
         call = {"name": name, "id": "demo", "args": {}}
@@ -146,7 +158,7 @@ def tool_context(monkeypatch):
 def test_local_token_and_scope_binding(monkeypatch, tool_context):
     """检查本地随机密钥、配置优先级与 scope 绑定。"""
     from backend import settings
-    from tools.executor import _self_check
+    from security.execution import _self_check
 
     monkeypatch.delenv("SCOPE_TOKEN_SECRET", raising=False)
     monkeypatch.delitem(settings.config, "SCOPE_TOKEN_SECRET", raising=False)
@@ -171,20 +183,57 @@ def test_local_token_and_scope_binding(monkeypatch, tool_context):
 
 
 def test_model_cannot_bind_or_dispatch_business_operations(monkeypatch):
-    """即使 PDP 误放行，模型也拿不到后端读取或写入能力。"""
+    """即使 PDP 误放行，普通生成阶段也不能调用写工具或业务操作。"""
 
     state = {"id": "test"}
     monkeypatch.setattr(executor.policy, "resolve", lambda *_: (state, {}))
     monkeypatch.setattr(executor.policy, "authorize", lambda *_: {"decision": "allow"})
-    monkeypatch.setattr(executor, "log", lambda *_: None)
+    monkeypatch.setattr(execution, "log", lambda *_: None)
     for actor, names in WORKFLOW.items():
-        for name in names - {PLAN_STATE}:
+        for name in (names | BUSINESS_ACCESS[actor]) - {PLAN_STATE}:
             with pytest.raises(PermissionError, match="tool_not_available"):
                 executor.make_tool(name)
             call = {"id": "t", "args": {}, "name": name}
-            with pytest.raises(PermissionError, match="tool_not_available"):
-                asyncio.run(executor.dispatch(state, actor, call, "model"))
+            sources = ("model", "workflow") if name in BUSINESS_RULES else ("model",)
+            for source in sources:
+                with pytest.raises(PermissionError, match="tool_not_available"):
+                    asyncio.run(executor.dispatch(state, actor, call, source))
     assert state == {"id": "test"}
+
+
+def test_backend_cannot_borrow_another_actor(monkeypatch):
+    """面试官即使直接调用规划函数，也不能借用规划身份。"""
+    state = dict(id="demo", setup={"resume": "Python"})
+    audit = []
+    monkeypatch.setattr(execution, "log", lambda *args: audit.append(args))
+    token = policy.node.set((state, {"actor": "interviewer"}))
+    try:
+        with pytest.raises(PermissionError, match="unbound_agent"):
+            operations.get_resume(state)
+    finally:
+        policy.node.reset(token)
+    assert audit[0][1] == "operation"
+    assert audit[0][-1]["decision"] == "deny"
+
+
+def test_planner_reads_without_tool_dispatch(monkeypatch, tool_context):
+    """通过已绑定身份直接取得简历标签，仍需两次授权和单独审计。"""
+    state = dict(id="demo", task_id="task", setup={"resume": "Python"})
+    checks = []
+    audit = []
+
+    def authorize(view, actor, name, source):
+        checks.append((actor, name, source))
+        claim = scope_token.binding(view, tool_context, source)
+        claim.update(actor=actor, tool=name, scope="resume.read")
+        return dict(decision="allow", scope_token=scope_token.issue(claim))
+
+    monkeypatch.setattr(policy, "authorize", authorize)
+    monkeypatch.setattr(execution, "log", lambda *args: audit.append(args))
+    monkeypatch.setattr(executor, "dispatch", lambda *_: pytest.fail("unexpected dispatch"))
+    assert operations.get_resume(state) == {"skills": ["Python"]}
+    assert checks == [("planner", "get_resume", "workflow")] * 2
+    assert audit[0][1:5] == ("operation", "planner", "get_resume", "ok")
 
 
 def _note_fixture(context):
@@ -220,14 +269,14 @@ def _note_fixture(context):
 def test_note_token_binding(tool_context):
     """其他场次、任务、轮次或参数均不能复用同一凭证。"""
     state, payload, outcome = _note_fixture(tool_context)
-    executor._self_check(outcome, RECORD_NOTE, "evaluator", payload, state, "workflow")
+    execution._self_check(outcome, RECORD_NOTE, "evaluator", payload, state, "workflow")
     for patch in ({"id": "other"}, {"task_id": "new"}, {"answers": [{}]}):
         with pytest.raises(PermissionError, match="scope_token_note_mismatch"):
-            executor._self_check(
+            execution._self_check(
                 outcome, RECORD_NOTE, "evaluator", payload, state | patch, "workflow"
             )
     with pytest.raises(PermissionError, match="scope_token_note_mismatch"):
-        executor._self_check(
+        execution._self_check(
             outcome,
             RECORD_NOTE,
             "evaluator",
@@ -258,16 +307,11 @@ def test_note_write_rollback(monkeypatch, mode, tool_context):
         else:
             raise RuntimeError("模拟写入中断")
 
-    monkeypatch.setitem(
-        executor.CAPABILITIES,
-        RECORD_NOTE,
-        dataclasses.replace(spec, handler=faulty_handler),
-    )
     monkeypatch.setattr(policy, "authorize", lambda *_: outcome)
-    expected = RuntimeError if mode == "exception" else executor.PostExecViolation
+    expected = RuntimeError if mode == "exception" else execution.PostExecViolation
     with pytest.raises(expected):
-        asyncio.run(
-            executor._run(state, "evaluator", RECORD_NOTE, "workflow", payload, outcome)
+        execution.run(
+            state, "evaluator", RECORD_NOTE, "workflow", payload, outcome, faulty_handler
         )
     assert state == before
     assert outcome["decision"] == "deny"
@@ -301,7 +345,7 @@ def test_signed_context_must_match(field, tool_context):
     claims[field] = 2 if field == "turn" else "other"
     outcome = dict(scope_token=scope_token.issue(claims))
     with pytest.raises(PermissionError, match=f"scope_token_{field}_mismatch"):
-        executor._self_check(outcome, "get_resume", "planner", None, state, "workflow")
+        execution._self_check(outcome, "get_resume", "planner", None, state, "workflow")
 
 
 @pytest.mark.parametrize("operation", ["save_answer", "save_evaluation"])
@@ -311,7 +355,8 @@ def test_exact_change_required(monkeypatch, tool_context, operation, fault):
     state = dict(
         id="demo", task_id="task", answers=[{"answer": "之前"}, {"answer": "本轮"}]
     )
-    spec = OPERATIONS[operation]
+    spec = BUSINESS_RULES[operation]
+    original = getattr(operations, "_" + operation)
     actor = "evaluator" if operation == "save_evaluation" else "session_service"
     payload = {"accuracy": 80} if actor == "evaluator" else {"answer": "下一轮"}
     before = copy.deepcopy(state)
@@ -325,7 +370,7 @@ def test_exact_change_required(monkeypatch, tool_context, operation, fault):
                 data.update(accuracy=99)
             else:
                 data.update(answer="错误")
-        spec.handler(active, data)
+        original(active, data)
         if fault == "earlier":
             active["answers"][0]["answer"] = "覆盖"
         elif fault == "extra":
@@ -333,16 +378,59 @@ def test_exact_change_required(monkeypatch, tool_context, operation, fault):
         elif fault == "exception":
             raise RuntimeError("模拟中断")
 
-    monkeypatch.setitem(
-        executor.CAPABILITIES,
-        operation,
-        dataclasses.replace(spec, handler=faulty_handler),
-    )
     monkeypatch.setattr(policy, "authorize", lambda *_: outcome)
-    expected = RuntimeError if fault == "exception" else executor.PostExecViolation
+    expected = RuntimeError if fault == "exception" else execution.PostExecViolation
     with pytest.raises(expected):
-        asyncio.run(
-            executor._run(state, actor, operation, "workflow", payload, outcome)
-        )
+        execution.run(state, actor, operation, "workflow", payload, outcome, faulty_handler)
     assert state == before
     assert outcome["decision"] == "deny"
+
+
+def test_write_requires_expected_update(monkeypatch):
+    """遗漏写入核验时，在启动自检就能定位到具体操作。"""
+    spec = dataclasses.replace(BUSINESS_RULES["save_answer"], expected_update=None)
+    monkeypatch.setitem(BUSINESS_RULES, "save_answer", spec)
+    with pytest.raises(ValueError, match="save_answer 缺少写入结果核验规则"):
+        validate_catalog()
+
+
+@pytest.mark.parametrize("overwrite", [False, True])
+def test_custom_write_rule(monkeypatch, tool_context, overwrite):
+    """通过能力声明接入测试操作，同一资源内的额外改动也必须回滚。"""
+    name = "append_test_topic"
+    state = {"id": "demo", "task_id": "task", "plan": ["first"]}
+    before = copy.deepcopy(state)
+
+    def handler(active, payload):
+        active["plan"].append(payload["topic"])
+        if overwrite:
+            active["plan"][0] = "unexpected"
+
+    def expected(snapshot, payload):
+        return snapshot | {"plan": snapshot["plan"] + [payload["topic"]]}
+
+    spec = dataclasses.replace(
+        BUSINESS_RULES["save_interview_plan"],
+        scope="test_topic.write",
+        contract=("topic",),
+        expected_update=expected,
+    )
+    monkeypatch.setitem(BUSINESS_RULES, name, spec)
+    claims = scope_token.binding(state, tool_context, "workflow")
+    claims.update(actor="planner", tool=name, scope=spec.scope)
+    outcome = dict(decision="allow", scope_token=scope_token.issue(claims))
+    monkeypatch.setattr(policy, "authorize", lambda *_: outcome)
+
+    def run():
+        return execution.run(
+            state, "planner", name, "workflow", {"topic": "new"}, outcome, handler
+        )
+
+    if overwrite:
+        with pytest.raises(execution.PostExecViolation):
+            run()
+        assert outcome["reason"] == "post_exec_scope_violation"
+        assert state == before
+    else:
+        assert run() is None
+        assert state["plan"] == ["first", "new"]

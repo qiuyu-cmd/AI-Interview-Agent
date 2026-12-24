@@ -1,16 +1,16 @@
 """报告代理：汇总全部问答与评分，生成第三人称面试报告。"""
 
+from backend import operations
 from backend.model import generate
 from backend.schemas import Report
-from tools.executor import invoke
 
 SCORE_DIMENSIONS = ("accuracy", "clarity", "depth")  # 参与加权平均的三个维度
 
 
 async def reporter(state):
     """仅根据已评分的问答生成报告，未进入考察阶段时保留空分数。"""
-    answers = await invoke(state, "reporter", "get_interview_history")
-    ratings = await invoke(state, "reporter", "get_evaluations")
+    answers = operations.get_interview_history(state, "reporter")
+    ratings = operations.get_evaluations(state)
     if not ratings:
         # 无评分时不虚构报告，直接给出空结论。
         report = dict(
@@ -42,4 +42,4 @@ async def reporter(state):
         else:
             score = round(sum(dimensions.values()) / len(SCORE_DIMENSIONS))
         report.update(score=score, dimensions=dimensions)
-    await invoke(state, "reporter", "generate_report", report)
+    operations.generate_report(state, report)

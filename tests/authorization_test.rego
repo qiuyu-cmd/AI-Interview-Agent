@@ -265,6 +265,7 @@ test_record_note if {
 	}
 }
 
+# 以仅覆盖 1/2 考点、仍有题可问且未超时的请求作为对照。
 advance_request := object.union(note_request, {
 	"tool": {"actor": "supervisor", "name": "advance_phase", "scope": "phase.advance"},
 	"chain": {"actor": "supervisor", "parent": "evaluator", "grants": ["phase.advance"]},
@@ -273,8 +274,10 @@ advance_request := object.union(note_request, {
 })
 
 test_refuse_early_and_out_of_order if {
+	# 还有考点且未超时。即使身份和工具匹配，也应拒绝提前推进。
 	early := decision with input as advance_request
 	early.reason == "tool_phase_denied"
+	# 超时可以结束阶段，但不能跳级、忽略阶段冲突或省略保存和评分。
 	every bad in [{"next_phase": "qa"}, {"stored_phase": "experience"}, {"answer_saved": false}, {"assessed": false}] {
 		blocked := decision with input as object.union(advance_request, {"environment": bad}) with input.environment.phase_expired as true
 		blocked.reason == "tool_phase_denied"
@@ -282,6 +285,7 @@ test_refuse_early_and_out_of_order if {
 }
 
 test_adjacent_advancement if {
+	# 分别验证覆盖达标、题目用尽、阶段超时，以及无需评分的开场和反问。
 	every condition in [{"covered": 2}, {"exhausted": true}, {"phase_expired": true}, {"phase": "opening", "stored_phase": "opening", "next_phase": "experience", "assessed": false}, {"phase": "qa", "stored_phase": "qa", "next_phase": "closing", "assessed": false}] {
 		accepted := decision with input as object.union(advance_request, {"environment": condition})
 		accepted.decision == "allow"
@@ -306,6 +310,18 @@ test_only_finish_after_report if {
 		blocked := decision with input as object.union(end_request, patch)
 		blocked.decision == "deny"
 	}
+}
+
+test_model_writes_require_matching_step if {
+	ready := object.union(advance_request, {"environment": {"covered": 2}})
+	every req in [note_request, ready, end_request] {
+		accepted := decision with input as req with input.tool.source as "model" with input.environment.model_action as req.tool.name
+		accepted.decision == "allow"
+		wrong := decision with input as req with input.tool.source as "model" with input.environment.model_action as "get_plan_state"
+		wrong.reason == "model_write_forbidden"
+	}
+	early := decision with input as advance_request with input.tool.source as "model" with input.environment.model_action as "advance_phase"
+	early.reason == "tool_phase_denied"
 }
 
 test_model_cannot_claim_workflow_writes if {

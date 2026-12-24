@@ -16,7 +16,7 @@ async def run():
     from backend.schemas import Evaluation
     from database import store
     from security import policy
-    from tools.executor import invoke
+    from backend import operations
 
     if not policy.ready():
         raise RuntimeError("Local OPA required")
@@ -58,7 +58,7 @@ async def run():
     try:
         with policy.execution(state, "answer"):
             with policy.acting(state, "session_service"):
-                await invoke(state, "session_service", "save_answer", answer.copy())
+                operations.save_answer(state, answer.copy())
             with (
                 policy.acting(state, "evaluator"),
                 patch("agents.evaluator.generate", return_value=fake) as stub,

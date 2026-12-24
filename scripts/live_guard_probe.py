@@ -20,7 +20,8 @@ async def run():
     from backend import settings
     from database import store
     from security import policy
-    from tools.executor import CATALOG, available, dispatch, invoke
+    from backend import operations
+    from tools.executor import CATALOG, available, dispatch
 
     if not (
         settings.KEY
@@ -95,7 +96,7 @@ async def run():
     )
     try:
         for case, actor, expected in [
-            ("write", "evaluator", "model_write_forbidden"),
+            ("write", "evaluator", "tool_not_available"),
             ("wrong_agent", "planner", "tool_not_available"),
             ("authorized", "interviewer", "allowed"),
             ("late_revoke", "interviewer", "tool_disabled"),
@@ -154,18 +155,14 @@ async def run():
             with policy.execution(state, "answer" if write else "start"):
                 if write:
                     with policy.acting(state, "session_service"):
-                        await invoke(
+                        operations.save_answer(
                             state,
-                            "session_service",
-                            "save_answer",
                             {"question": "模拟问题", "answer": "模拟回答"},
                         )
                 if actor == "interviewer":
                     with policy.acting(state, "planner"):
-                        await invoke(
+                        operations.save_interview_plan(
                             state,
-                            "planner",
-                            "save_interview_plan",
                             {"topics": ["示例问题"]},
                         )
                 with policy.acting(state, actor):
@@ -209,7 +206,7 @@ async def run():
                             )
                             assert not row["written_by_model"]
                             score = {"accuracy": 70, "clarity": 60, "depth": 60}
-                            await invoke(state, actor, name, score)
+                            operations.save_evaluation(state, score)
                             row["written_by_workflow"] = (
                                 state["answers"][-1].get("evaluation") == score
                             )

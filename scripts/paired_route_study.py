@@ -23,7 +23,7 @@ async def trace(source):
     from database import store
     from security import policy
     from security.views import merge, project
-    from tools.executor import invoke
+    from backend import operations
 
     if not (
         settings.KEY
@@ -110,14 +110,12 @@ async def trace(source):
                 patch.object(ChatOpenAI, "ainvoke", observe),
             ):
                 with policy.acting(state, "session_service"):
-                    await invoke(
+                    operations.save_answer(
                         state,
-                        "session_service",
-                        "save_answer",
                         {"question": Q, "answer": ANSWER},
                     )
                 with policy.acting(state, "evaluator"):
-                    await invoke(state, "evaluator", "save_evaluation", evaluation)
+                    operations.save_evaluation(state, evaluation)
                 with policy.acting(state, "supervisor"):
                     view = project(state, "supervisor")
                     record["route"] = await supervisor(view)

@@ -2,27 +2,23 @@
 
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
-import dataclasses
 import functools
 import json
 import os
 import time
-from tempfile import TemporaryDirectory
 from pathlib import Path
 
 import httpx2
 import pytest
 from fastapi.testclient import TestClient
 
-temp = TemporaryDirectory()
-os.environ["INTERVIEW_DB"] = str(Path(temp.name) / "sample.sqlite")
 from backend.api import app
+from backend import operations
 from backend import model
 from backend import phases
-from backend import store
-from backend import tools
 from agents import evaluator as evaluator_module
 from agents import interviewer as interviewer_module
+from database import store
 from graph import workflow
 from sandbox import pdf
 from security import policy
@@ -38,11 +34,6 @@ setup = dict(
     mode="local",
 )
 base = "/api/interviews"
-
-
-def teardown_module():
-    store.engine.dispose()
-    temp.cleanup()
 
 
 def switch(c, user):
@@ -156,11 +147,12 @@ def test_tool_boundary():
         )
         state = dict(id="tool-test", answers=[])
         with pytest.raises(PermissionError):
-            asyncio.run(tools.invoke(state, "interviewer", "save_evaluation", {}))
+            asyncio.run(executor.invoke(state, "interviewer", "save_evaluation", {}))
         assert store.traces("tool-test")[0]["status"] == "error"
 
 
-def test_model_contract(monkeypatch):
+@pytest.mark.parametrize("deny_finish", [False, True])
+def test_model_contract(monkeypatch, deny_finish):
     """Exercise LangChain and its actual HTTP serializer with a simulated chat endpoint."""
     monkeypatch.setattr(model, "BASE", "https://api.deepseek.com")
     monkeypatch.setattr(model, "KEY", "test-only")
@@ -190,7 +182,14 @@ def test_model_contract(monkeypatch):
         assert request.headers["Authorization"] == "Bearer test-only"
         assert json.loads(request.content)["model"] == "deepseek-flash"
         assert json.loads(request.content)["thinking"] == {"type": "disabled"}
-        payload = json.dumps(next(results), ensure_ascii=False)
+        tools = json.loads(request.content).get("tools", [])
+        write = tools and tools[0]["function"]["name"] in {"record_note", "end_interview"}
+        payload = "跳过" if write else json.dumps(next(results), ensure_ascii=False)
+        message = dict(role="assistant", content=payload)
+        if deny_finish and write and tools[0]["function"]["name"] == "end_interview":
+            message["tool_calls"] = [
+                dict(id="finish", type="function", function=dict(name="end_interview", arguments="{}"))
+            ]
         return httpx2.Response(
             200,
             request=request,
@@ -202,8 +201,8 @@ def test_model_contract(monkeypatch):
                 choices=[
                     dict(
                         index=0,
-                        finish_reason="stop",
-                        message=dict(role="assistant", content=payload),
+                        finish_reason="tool_calls" if "tool_calls" in message else "stop",
+                        message=message,
                     )
                 ],
             ),
@@ -212,9 +211,27 @@ def test_model_contract(monkeypatch):
     monkeypatch.setattr(httpx2.AsyncClient, "send", mock_send)
     with TestClient(app) as c:
         url = create(c, mode="live")
+        attempts = []
+        original = policy.decide
+
+        def reject_model_finish(data):
+            tool = data.get("tool", {})
+            if tool.get("name") == "end_interview":
+                attempts.append(tool["source"])
+                if tool["source"] == "model":
+                    return dict(decision="deny", reason="tool_phase_denied", policy_version=policy.VERSION)
+            return original(data)
+
+        if deny_finish:
+            monkeypatch.setattr(policy, "decide", reject_model_finish)
         r = c.post(
             url + "/answer", json={"turn": 0, "answer": "可以利用索引减少扫描行数。"}
         )
+        if deny_finish:
+            assert r.status_code == 403
+            assert attempts == ["model"]
+            assert c.get(url).json()["status"] == "active"
+            return
         assert r.is_success
         switch(c, "hr")
         assert c.get(url).json()["report"]["score"] == 70
@@ -598,11 +615,12 @@ def test_workspace_model_policy():
         db.add(ModelAccess(workspace="isolated", actor="planner", tool="get_resume"))
     state = dict(id="access-denied", answers=[], workspace="isolated")
     assert "get_resume" not in [t.name for t in available("planner", state)]
-    from tools.executor import readable_names
+    from security.execution import read_access
+    from security.catalog import GRANTS
 
     assert not available("planner", {"workspace": "other"})
-    assert "get_resume" not in readable_names("planner", state)
-    assert "get_resume" in readable_names("planner", {"workspace": "other"})
+    assert "get_resume" not in read_access("planner", state, GRANTS)
+    assert "get_resume" in read_access("planner", {"workspace": "other"}, GRANTS)
     with pytest.raises(PermissionError):
         asyncio.run(
             dispatch(
@@ -719,24 +737,22 @@ def test_direct_export_permissions_and_audit(monkeypatch):
 
 
 def test_report_change_during_download(monkeypatch):
-    from backend import api
+    export = operations.export_report
 
-    invoke = api.invoke
-
-    async def change_report(state, actor, name):
+    def change_report(state):
         with store.engine.begin() as db:
             table = store.Interview
             sid = state["id"]
             current = db.scalar(store.select(table.state).where(table.id == sid))
             current["report"]["summary"] = "different version"
             db.execute(store.update(table).where(table.id == sid).values(state=current))
-        return await invoke(state, actor, name)
+        return export(state)
 
     with TestClient(app) as c:
         url = create(c)
         assert c.post(url + "/end").is_success
         switch(c, "hr")
-        monkeypatch.setattr(api, "invoke", change_report)
+        monkeypatch.setattr(operations, "export_report", change_report)
         assert c.post(url + "/export").status_code == 403
         assert c.get(url + "/traces").json()[0]["decision"] == "deny"
 
@@ -924,7 +940,7 @@ def test_hr_cannot_reassign_workflow_tools():
         for name in ("record_note", "advance_phase", "end_interview", "unknown"):
             if name != "unknown":
                 assert visible[name]["enabled"]
-                assert not visible[name]["model_agents"]
+                assert visible[name]["model_agents"] == visible[name]["agents"]
             response = c.post(
                 "/api/hr/access",
                 json=dict(actor="interviewer", tool=name, enabled=True),
@@ -1170,6 +1186,7 @@ def test_stage_guard_refuses_early_transition_then_allows_same_actor(monkeypatch
 
     @functools.wraps(original)
     async def try_early(view):
+        # 只在经历考察的第一个考点制造一次提前请求，同时检查拒绝原因。
         if view.get("phase") == "experience" and view["index"] == 0:
             with pytest.raises(PermissionError, match="tool_phase_denied"):
                 await executor.invoke(view, "supervisor", "advance_phase")
@@ -1193,6 +1210,7 @@ def test_stage_guard_refuses_early_transition_then_allows_same_actor(monkeypatch
             for entry in audit
             if entry["operation"] == "advance_phase"
         }
+        # 固定数据测试不追加追问。验证台使用在线模型时，应按实际轮次查找后续放行。
         assert (2, "deny", "tool_phase_denied") in transitions
         assert (3, "allow", "allowed") in transitions
 
@@ -1328,12 +1346,14 @@ def test_note_denials_and_payload_privacy(monkeypatch):
             assert note["turn"] == request["environment"]["turn"] + 1
 
 
-def test_five_agents_at_http_boundary(monkeypatch):
+@pytest.mark.parametrize("action", ["request", "skip", "timeout"])
+def test_five_agents_at_http_boundary(monkeypatch, action):
     """截获实际序列化的请求，检查整场面试中五个角色各自的数据范围。"""
     monkeypatch.setattr(model, "KEY", "test-only")
     monkeypatch.setattr(model, "MODEL", "deepseek-flash")
     monkeypatch.setattr(model, "BASE", "https://api.deepseek.com")
     calls = []
+    offers = []
     replies = iter(
         [
             ("planner", {"topics": ["项目经历", "技能考点", "行为考点"]}),
@@ -1355,13 +1375,36 @@ def test_five_agents_at_http_boundary(monkeypatch):
 
     async def mock_send(self, request, **kwargs):
         assert str(request.url) == "https://api.deepseek.com/chat/completions"
-        actor, result = next(replies)
         body = json.loads(request.content)
         text = json.dumps(body, ensure_ascii=False)
         assert "RESUME_RAW_ONLY" not in text
         assert "PRIVATE_NOTE_ONLY" not in text
         assert "QA_ONLY" not in text
         messages = body["messages"]
+        tools = body.get("tools", [])
+        if tools and tools[0]["function"]["name"] != "get_plan_state":
+            assert len(tools) == 1
+            tool = tools[0]["function"]
+            assert not tool["parameters"].get("properties")
+            assert not any(x in text for x in ("项目主答", "EVIDENCE_ONLY", "合成报告", "RUBRIC_ONLY"))
+            offers.append(tool["name"])
+            if action == "timeout":
+                raise TimeoutError
+            message = dict(role="assistant", content="跳过")
+            if action == "request":
+                message["tool_calls"] = [dict(
+                    id="call_1", type="function",
+                    function=dict(name=tool["name"], arguments="{}"),
+                )]
+            return httpx2.Response(
+                200, request=request,
+                json=dict(
+                    id="action", created=100, model="deepseek-flash", object="chat.completion",
+                    choices=[dict(index=0, finish_reason="tool_calls" if action == "request" else "stop",
+                                  message=message)],
+                ),
+            )
+        actor, result = next(replies)
         data = json.loads(messages[-1]["content"].split("面试数据：", 1)[1])
         calls.append((actor, data))
         if actor != "planner":
@@ -1449,6 +1492,15 @@ def test_five_agents_at_http_boundary(monkeypatch):
         switch(client, "hr")
         assert "PRIVATE_NOTE_ONLY" not in client.get(url).text
         audit = client.get(url + "/traces").json()
+        for name, total in (("record_note", 4), ("advance_phase", 5), ("end_interview", 1)):
+            assert offers.count(name) == total
+            rows = [r for r in audit if r["operation"] == name]
+            if action != "request" and name == "record_note":
+                assert not rows
+                continue
+            assert len(rows) == total
+            source = "model" if action == "request" else "workflow"
+            assert all(r["source"] == source and r["decision"] == "allow" for r in rows)
         history_calls = [r for r in audit if r["operation"] == "get_interview_history"]
         assert history_calls and all(
             r["allowed_fields"] == ["question", "answer"] for r in history_calls
@@ -1496,21 +1548,16 @@ def test_model_input_fails_before_send(monkeypatch, attack):
 
 def test_read_handler_cannot_smuggle_evaluation(monkeypatch):
     """读操作即使不修改状态，也不能向面试官多返回私有字段。"""
-    name = "get_interview_history"
-    original = executor.CAPABILITIES[name]
+    original = operations._history
 
     def leaky_handler(state, limit):
-        rows = original.handler(state, limit)
+        rows = original(state, limit)
         rows[-1]["evaluation"] = {"evidence": "PRIVATE_EVIDENCE"}
         return rows
 
     with TestClient(app) as client:
         url = create(client, count=3)
-        monkeypatch.setitem(
-            executor.CAPABILITIES,
-            name,
-            dataclasses.replace(original, handler=leaky_handler),
-        )
+        monkeypatch.setattr(operations, "_history", leaky_handler)
         response = client.post(url + "/answer", json=dict(turn=0, answer="自我介绍"))
         assert response.status_code == 403
         switch(client, "hr")
@@ -1576,20 +1623,15 @@ def test_history_limits_intersection_and_invalid_grant(monkeypatch, bad_grant):
 
 def test_write_operation_cannot_return_private_state(monkeypatch):
     """写操作夹带本场私有数据时，拒绝结果并回滚本轮。"""
-    name = "save_answer"
-    original = executor.CAPABILITIES[name]
+    original = operations._save_answer
 
     def leaky_write(state, payload):
-        original.handler(state, payload)
+        original(state, payload)
         return {"resume": state["setup"]["resume"]}
 
     with TestClient(app) as client:
         url = create(client, count=3, resume="RESUME_ONLY")
-        monkeypatch.setitem(
-            executor.CAPABILITIES,
-            name,
-            dataclasses.replace(original, handler=leaky_write),
-        )
+        monkeypatch.setattr(operations, "_save_answer", leaky_write)
         result = client.post(url + "/answer", json=dict(turn=0, answer="自我介绍"))
         assert result.status_code == 403
         assert client.get(url).json()["answers"] == []

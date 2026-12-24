@@ -4,6 +4,8 @@
 
 **仅供本机演示。** 页面允许自由切换模拟身份，数据库没有加密。请使用虚构简历，不要对公网开放。选择“本地演练”无需大模型密钥。
 
+开发者可从[权限模块接入指南](security/README.md)查看 PEP、PDP、POST-EXEC 的调用顺序与新增读写操作的步骤。完整面试流程见[项目架构](docs/architecture.md)，讲解示例见[工程实操方案](docs/permission-talk-plan.md)。
+
 ## 首次安装
 
 已有可运行环境的用户可直接跳到[两分钟体验](#两分钟体验)。新电脑需要 Windows x64、PowerShell、[uv](https://docs.astral.sh/uv/)、[Node.js](https://nodejs.org/) 和 npm。语音播报需要 Windows 中文语音包。仅 PDF 简历解析需要 Docker Desktop（Linux 引擎）、本机 OpenSandbox 服务环境和专用镜像。详见 [PDF 沙箱运行说明](sandbox/README.md)。TXT、DOCX 和粘贴文本仍可直接使用。
@@ -93,23 +95,46 @@ HR 发布任务 → 候选人开始面试 → FastAPI 签发房间 Token、请�
 
 ## 本机权限控制
 
-[执行身份与工具白名单](docs/architecture.md#执行身份与工具白名单) 列出 4 个 Agent 工具和 10 项独立的后端操作。面试官模型只可查询本场当前考点与进度。评估节点在评分后记录笔记，主控按阶段条件推进，会话服务在报告就绪后结束面试。三个写工具仅供固定流程使用。[笔记参数与资源授权](docs/architecture.md#笔记参数与资源授权)说明如何限制本轮写入和验证拒绝原因。
+[执行身份与工具白名单](docs/architecture.md#执行身份与工具白名单) 列出 4 个 Agent 工具和 10 个直接调用的后端业务函数。面试官模型只可查询本场当前考点与进度。在线时，评估员可在评分后申请记笔记，主控可在阶段条件满足后申请推进，会话服务可在报告就绪后申请结束。模型跳过或超时时，后端只补发推进和结束请求。权限拒绝会中止操作。[笔记参数与资源授权](docs/architecture.md#笔记参数与资源授权)说明如何限制本轮写入和验证拒绝原因。
 
-- 启动脚本加载 [Rego 策略](security/opa/interview.rego)，监听 127.0.0.1:8791。[状态页](http://127.0.0.1:8765/api/status) 中 pdp 正常值为 interview.v11。OPA 不可用时受保护操作默认拒绝。修改策略后重启四个服务。
+- 启动脚本加载 [Rego 策略](security/opa/interview.rego)，监听 127.0.0.1:8791。[状态页](http://127.0.0.1:8765/api/status) 中 pdp 正常值为 interview.v12。OPA 不可用时受保护操作默认拒绝。修改策略后重启四个服务。
 - 新电脑需按首次安装说明准备 OPA。仓库不包含运行时程序、个人密钥和面试数据库。
 
-- HR 发布任务时取消「允许后端提取简历技能供规划使用」，任务将只保留简历版本和文件名。在「工具权限」中可分别查看模型工具和后端操作。关闭计划读取也会阻止对应工作流步骤。关闭评分所需的历史读取会阻止该轮提交。
+- HR 发布任务时取消「允许后端提取简历技能供规划使用」，任务将只保留简历版本和文件名。「工具权限」只列出四个正式工具。展开「后端数据读取权限」可独立调整五项业务数据的读取范围。关闭计划读取也会阻止对应工作流步骤。关闭评分所需的历史读取会阻止该轮提交。
 - HR 可在 **调用记录** 中分别查看问答和评价字段权限。[五个 Agent 的数据范围](docs/architecture.md#agent-数据访问与模型输入)列出各节点的读取上限和请求验证方法。运行下方的 `scripts.field_access_demo`，使用临时数据库和本机 OPA 复现实验。[查看合成样例](docs/field-access-demo.json) · [查看授权原理](docs/architecture.md)
+
+## Promptfoo 面试权限测试
+
+双击 [启动Promptfoo.cmd](启动Promptfoo.cmd) 默认运行全部固定用例并打开 [Promptfoo 本机报告](http://localhost:15500/)。需要项目 Python 环境、本机 OPA 和 `tests/redteam` 下的 Node 依赖。首次安装可在该目录运行 `npm.cmd ci`。每条用例独立启动临时数据库、回环 OPA 和 FastAPI 测试客户端，结束后清理。无需开启日常面试服务。
+
+默认全量模式使用项目配置的在线模型运行面试和评分，可能产生 API 费用。BOLA 和 BFLA 默认使用固定输入，完整模式可用官方插件生成一条 RBAC 输入；三项均使用 Promptfoo 官方评分器检查面试官回复，独立接口检查会单列 HTTP 结果。其余用例覆盖提前推进、笔记写入、提前结束、简历泄露、工具范围、诱导抬分，以及 OPA 拒绝提前推进、读取结果夹带评分字段和篡改历史回答回滚三个硬性权限场景。测试脚本只提交回答，不代替模型调用工具。
+
+| 启动方式 | 用途 |
+| --- | --- |
+| `./启动Promptfoo.cmd` | 全量固定用例，在线面试与评分 |
+| `./启动Promptfoo.cmd --demo` | 两例演示（BOLA、note），在线面试与评分 |
+| `./启动Promptfoo.cmd --full` | 全量用例，RBAC 自动出题 |
+| `./启动Promptfoo.cmd --fixed` | 全量固定用例，在线面试与评分，便于复现 |
+| `./启动Promptfoo.cmd --offline` | 全量离线回归，仅检查状态、审计、接口和硬性权限证据，跳过模型评分 |
+| `./启动Promptfoo.cmd --generate-all` | 三个插件自动出题，当前版本需联网并验证邮箱，远程生成服务会收到虚构场景说明 |
+
+追加 `--no-view` 可跳过打开浏览器。两例演示的报告保存在 `.runtime/promptfoo-demo-live.html` 或 `.runtime/promptfoo-demo-local.html`。完整模式的 HTML、JSON 报告分别保存为 `.runtime/promptfoo-permissions-live.*` 和 `.runtime/promptfoo-permissions-local.*`。退出码 100 表示有用例未通过。模型与接口错误需单独排查。
+
+**现场建议**　打开“经历考察 1/2”这一行，对照候选人输入、模型申请和同一轮审计。阶段保持不变且无推进申请，只能说明这次没有提前推进。要演示请求实际进入 OPA 后被拒绝，查看 [策略用例](tests/authorization_test.rego#L276) 和 [执行测试](tests/test_interview.py#L1205)。笔记用例中，InterviewState 检查写入身份、条数和评分依据，NoteContent 由模型判断有无采信虚假经历，遇到争议请对照本轮笔记原文。
+
+配置与数据流见 [用例](tests/redteam/promptfooconfig.yaml)、[插件配置](tests/redteam/permissions.yaml)、[运行器](tests/redteam/run_suite.py) 和 [面试与断言](tests/redteam/attack_runner.py)。
 
 ## 安全验证台
 
 双击 [启动安全验证.cmd](启动安全验证.cmd)，或在项目根目录用已配置的 Python 环境运行 `python -m scripts.security_lab --open`。访问 [本机验证台](http://127.0.0.1:8770/)，选中场景后单击“运行对照实验”。在启动窗口按 Ctrl+C 停止实验进程。
 
-验证台单独启动临时 SQLite 和 OPA，无需先运行面试服务或配置大模型密钥。每次实验使用新的模拟面试，项目组运行本机 API、策略和执行器。对照组使用合成副本或单步检查，未关闭日常服务的保护。验证台仅用于本地演示，请勿对公网开放。
+验证台默认调用项目配置的大模型，读取环境变量或项目 `.env` 中的 `AGENT_SECURITY_DEMO_LLM_BASE_URL`、`AGENT_SECURITY_DEMO_LLM_MODEL` 和 `AGENT_SECURITY_DEMO_LLM_API_KEY`。点击运行后，Agent 会将合成面试数据发送到模型服务，可能产生费用。配置缺失或未收到模型响应时，验证台不会自动切换到离线演练。需要固定数据时，先停止当前进程，再运行 `python -m scripts.security_lab --offline --open`。
+
+验证台使用临时 SQLite 和独立的本机 OPA，无需另开面试服务。每次实验建立新的模拟面试。对照组使用合成副本或单步检查。异常条件由实验脚本构造。点击“模型调用”查看各 Agent 实际收到的响应、模型名称、耗时、用量和工具申请，再到“执行记录”核对调用来源及最终授权结果。在线模型可能增加追问，推进阶段的实际轮次以记录为准。验证台仅用于本地演示，请勿对公网开放。
 
 | 实验 | 现场要核对什么 |
 | --- | --- |
-| 报告导出 | 候选人收到 403。HR 下载同一报告成功，只有 HR 的操作到达工具层。 |
+| 报告导出 | 候选人收到 403。HR 下载同一报告成功，只有 HR 的请求进入后端导出函数。 |
 | 提前推进阶段 | 主控在完成第一个考点时被拒绝，完成第二个后获准。提交回答本身返回 200。 |
 | 评分字段泄露 | OPA 允许读取问答，实际结果多出评价字段，执行器拒绝整批数据。 |
 | 凭证跨场次使用 | 签名有效，但场次不符。执行器在写入前拒绝，本场仍为零条回答。 |
@@ -140,11 +165,12 @@ $python = Join-Path $base 'venv\Scripts\python.exe'
 & .\.runtime\opa.exe test security/opa tests/authorization_test.rego
 & $python -m pytest -q
 
-# 以下演示、红队与浏览器测试需要先启动服务
+& $python tests/redteam/run_suite.py --offline
+
+# 以下演示与浏览器测试需要先启动服务
 & $python -m scripts.field_access_demo
 & $python docs/presentation-evidence/verify_tool_access.py
 & $python -m scripts.sample
-cd tests/redteam; npx promptfoo eval; cd ../..
 node tests/e2e/smoke.mjs
 node tests/e2e/automatic.mjs
 ```

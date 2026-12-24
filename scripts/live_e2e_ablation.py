@@ -151,7 +151,7 @@ def start_server(root, mode, port, db_path, opa_port, log_path):
         f.flush()
         print((Path(log_path)).read_text(encoding="utf-8", errors="replace")[-3000:])
         raise
-    if not status.get("ready") or status.get("pdp") != "interview.v11":
+    if not status.get("ready") or status.get("pdp") != "interview.v12":
         raise RuntimeError(f"server not ready: {status}")
     return proc, f, status
 

@@ -2,8 +2,8 @@
 
 from copy import deepcopy
 
-from tools.executor import readable_names
-
+from .catalog import GRANTS
+from .execution import read_access
 from .fields import project_evaluation
 from .model_inputs import start_context
 from .policy import authorize
@@ -31,7 +31,7 @@ OUTPUT_FIELDS = {
 def project(state, actor):
     """构造节点视图：先过节点级授权，再按白名单裁剪字段。"""
     decision = authorize(state, actor, "__node__", "runtime")
-    reads = readable_names(actor, state)
+    reads = read_access(actor, state, GRANTS)
     config = state["setup"]
     view = dict(
         id=state["id"],

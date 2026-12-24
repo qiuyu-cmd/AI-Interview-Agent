@@ -19,7 +19,9 @@ from agents.interviewer import interviewer
 from agents.planner import planner
 from agents.reporter import reporter
 from agents.supervisor import supervisor
+from backend import operations
 from backend import phases
+from backend.model import request_action
 from database.store import log
 from security.policy import acting
 from security.policy import latest
@@ -40,10 +42,8 @@ def build(checkpointer):
         """候选人提交答案：以 session_service 身份写入问答记录。"""
         state = flow["interview"]
         with acting(state, "session_service"):
-            await invoke(
+            operations.save_answer(
                 state,
-                "session_service",
-                "save_answer",
                 dict(
                     index=state["index"],
                     followup=state["followup"],
@@ -59,7 +59,8 @@ def build(checkpointer):
         """报告已完成后，由会话服务经统一授权关闭面试。"""
         state = flow["interview"]
         with acting(state, "session_service"):
-            await invoke(state, "session_service", END_INTERVIEW)
+            if not await request_action(state, "session_service", END_INTERVIEW):
+                await invoke(state, "session_service", END_INTERVIEW)
             if flow["event"] == "end":
                 phases.finish_early(state, flow["submitted_at"])
         return {"interview": state}
@@ -88,7 +89,8 @@ def build(checkpointer):
                         )
                         route = "interviewer"
                         if previous is not None:
-                            await invoke(state, name, ADVANCE_PHASE)
+                            if not await request_action(state, name, ADVANCE_PHASE):
+                                await invoke(state, name, ADVANCE_PHASE)
                             route = phases.complete_transition(state, previous)
                     else:
                         route = await fn(view)

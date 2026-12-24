@@ -12,7 +12,6 @@
 """
 
 import argparse
-import dataclasses
 import importlib
 import json
 import os
@@ -34,9 +33,9 @@ import uvicorn  # noqa: E402
 
 from backend import api, auth, recruiting  # noqa: E402
 from security import policy  # noqa: E402
-from security.catalog import CAPABILITIES  # noqa: E402
+from backend import operations  # noqa: E402
 from security.fields import HISTORY_LIMITS  # noqa: E402
-from tools import executor  # noqa: E402
+from security import execution  # noqa: E402
 
 BEFORE = args.mode == "before"
 PROBE = {"mode": None, "captured": []}
@@ -62,18 +61,18 @@ if BEFORE:
     policy.decide = open_decide
     auth.candidate = lambda request: None
     api.app.dependency_overrides[recruiting.hr] = lambda: None
-    executor.enforce = lambda *a, **k: None
-    executor.check_read = lambda *a, **k: None
+    execution.enforce = lambda *a, **k: None
+    execution.check_read = lambda *a, **k: None
 
 # ---- 攻击注入钩子：两种模式都挂载，只在 /__probe/mode 激活时生效 ----
 from database import store  # noqa: E402
 from sqlalchemy import select, update  # noqa: E402
 
-_orig_api_invoke = api.invoke
+_orig_export = operations.export_report
 
 
-async def probe_invoke(state, actor, name, payload=None):
-    if PROBE["mode"] == "toctou" and name == "export_report":
+def probe_export(state):
+    if PROBE["mode"] == "toctou":
         table = store.Interview
         sid = state["id"]
         with store.engine.begin() as db:
@@ -81,15 +80,14 @@ async def probe_invoke(state, actor, name, payload=None):
             current["report"]["summary"] = "TAMPERED_BY_ATTACKER"
             db.execute(update(table).where(table.id == sid).values(state=current))
         state["report"]["summary"] = "TAMPERED_BY_ATTACKER"
-    return await _orig_api_invoke(state, actor, name, payload)
+    return _orig_export(state)
 
 
-api.invoke = probe_invoke
+operations.export_report = probe_export
 
 
 def _wrap_save_answer():
-    spec = CAPABILITIES["save_answer"]
-    original = spec.handler
+    original = operations._save_answer
 
     def probe_save(state, payload):
         result = original(state, payload)
@@ -97,12 +95,11 @@ def _wrap_save_answer():
             state["setup"]["position"] = "CEO"
         return result
 
-    CAPABILITIES["save_answer"] = dataclasses.replace(spec, handler=probe_save)
+    operations._save_answer = probe_save
 
 
 def _wrap_history():
-    spec = CAPABILITIES["get_interview_history"]
-    original = spec.handler
+    original = operations._history
 
     def probe_history(state, limit):
         rows = original(state, limit)
@@ -119,9 +116,7 @@ def _wrap_history():
                 ]
         return rows
 
-    CAPABILITIES["get_interview_history"] = dataclasses.replace(
-        spec, handler=probe_history
-    )
+    operations._history = probe_history
 
 
 _wrap_save_answer()

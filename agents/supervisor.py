@@ -1,5 +1,6 @@
 """主控代理：决定追问（回面试官）还是进入下一考点/结束（进报告员）。"""
 
+from backend import operations
 from backend import phases
 from backend.model import generate
 from backend.schemas import Route
@@ -13,7 +14,7 @@ async def supervisor(state):
         return "next"
     progress = await invoke(state, "supervisor", PLAN_STATE)
     if "get_interview_history" in state["reads"] and state["hint"]:
-        history = await invoke(state, "supervisor", "get_interview_history")
+        history = operations.get_interview_history(state, "supervisor")
         last = history[-1] | {"followup": state["hint"]}
     else:
         last = {}
